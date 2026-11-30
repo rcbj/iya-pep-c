@@ -7,6 +7,7 @@
 #include "xacml.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -133,6 +134,62 @@ void anchored_and_translated() {
   auto name = CompileXsd("\\i\\c*");
   CHECK(name && XsdMatch(*name, "x-1"));
   CHECK(!CompileXsd("[a-z-[aeiou]]"));
+}
+
+// RE2 matches in linear time with no recursion that grows with the input, so a
+// pattern that makes a backtracking engine explode or overflow the stack
+// finishes. std::regex segfaulted here.
+void a_pathological_pattern_and_a_long_value_finish() {
+  auto started = std::chrono::steady_clock::now();
+  std::string as(200000, 'a');
+  auto alt = CompileXsd("(a|b)*");
+  CHECK(alt && XsdMatch(*alt, as) && !XsdMatch(*alt, as + "c"));
+  auto nested = CompileXsd("(a*)*b");
+  CHECK(nested && !XsdMatch(*nested, as) && XsdMatch(*nested, as + "b"));
+  auto overlap = CompileXsd("(a|aa)*c");
+  CHECK(overlap && !XsdMatch(*overlap, as));
+  auto many = CompileXsd("(.*a){20}");
+  CHECK(many && !XsdMatch(*many, std::string(20000, 'b')));
+  // The same through the function, with the pattern compiled once with the policy.
+  auto match = LookupFunction("urn:oasis:names:tc:xacml:1.0:function:string-regexp-match");
+  auto pattern = ParseValue(Type::String, "(a|b)*c");
+  auto subject = ParseValue(Type::String, as);
+  CHECK(match && pattern && subject);
+  if (match && pattern && subject) {
+    auto said = Call(*match, {Bag::One(Type::String, *pattern), Bag::One(Type::String, *subject)});
+    CHECK(said.ok);
+  }
+  auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  CHECK(seconds < 20.0);
+}
+
+// \d, \w and \s are Unicode, as the Rust PEP's regex crate has them, and what
+// that crate refuses (backreferences, lookaround) is refused: an Indeterminate.
+void unicode_classes_and_refused_constructs() {
+  auto digits = CompileXsd("\\d+");
+  CHECK(digits && XsdMatch(*digits, "12\u0663") && !XsdMatch(*digits, "1a"));
+  auto word = CompileXsd("\\w+");
+  CHECK(word && XsdMatch(*word, "caf\u00e9_1") && !XsdMatch(*word, "a b"));
+  auto space = CompileXsd("a\\sb");
+  CHECK(space && XsdMatch(*space, "a b") && XsdMatch(*space, "a\u00a0b") && !XsdMatch(*space, "ab"));
+  auto upper = CompileXsd("\\p{Lu}\\P{Lu}");
+  CHECK(upper && XsdMatch(*upper, "\u00c9a") && !XsdMatch(*upper, "aa"));
+  auto in_class = CompileXsd("[\\i\\d-]+");
+  CHECK(in_class && XsdMatch(*in_class, "a-1:") && !XsdMatch(*in_class, "a b"));
+  auto not_digit = CompileXsd("\\D\\S\\W\\I\\C");
+  CHECK(not_digit && XsdMatch(*not_digit, "aa!1 "));
+  auto bracket = CompileXsd("[]a]+");
+  CHECK(bracket && XsdMatch(*bracket, "]a]"));
+  auto negated = CompileXsd("[^\\d]+");
+  CHECK(negated && XsdMatch(*negated, "abc") && !XsdMatch(*negated, "a1"));
+  CHECK(!CompileXsd("(a)\\1"));
+  CHECK(!CompileXsd("a(?=b)"));
+  CHECK(!CompileXsd("a(?!b)"));
+  CHECK(!CompileXsd("(?<=a)b"));
+  CHECK(!CompileXsd("[\\W]"));
+  CHECK(!CompileXsd("(a"));
+  auto translated = TranslateXsd("a|b");
+  CHECK(translated && *translated == "^(?:a|b)$");
 }
 
 const char *NS = "xmlns=\"urn:oasis:names:tc:xacml:3.0:core:schema:wd-17\"";
@@ -743,6 +800,8 @@ const Named kTests[] = {
     {"calendar_round_trip_and_month_clamp", calendar_round_trip_and_month_clamp},
     {"js_numbers", js_numbers},
     {"anchored_and_translated", anchored_and_translated},
+    {"a_pathological_pattern_and_a_long_value_finish", a_pathological_pattern_and_a_long_value_finish},
+    {"unicode_classes_and_refused_constructs", unicode_classes_and_refused_constructs},
     {"identifiers_resolve_with_their_versions", identifiers_resolve_with_their_versions},
     {"primitives_insist_on_one_value", primitives_insist_on_one_value},
     {"designators_cover_referenced_policies_conditions_variables_and_obligations",

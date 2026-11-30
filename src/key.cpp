@@ -94,12 +94,17 @@ std::vector<uint8_t> SignRsa(EVP_PKEY *key, const std::string &input) {
   return sig;
 }
 
+// A key file must not be encrypted. Without a callback OpenSSL asks for the
+// passphrase on the terminal, which would stop a server at start. This one
+// gives no passphrase, so an encrypted key is refused.
+int NoPassphrase(char *, int, int, void *) { return -1; }
+
 }  // namespace
 
 SigningKey SigningKey::FromPem(const std::string &pem) {
   BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
   if (!bio) throw PepError("config", "the assertion key is neither an EC P-256 nor an RSA private key in PEM");
-  EVP_PKEY *raw = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  EVP_PKEY *raw = PEM_read_bio_PrivateKey(bio, nullptr, NoPassphrase, nullptr);
   BIO_free(bio);
   ERR_clear_error();
   if (!raw) throw PepError("config", "the assertion key is neither an EC P-256 nor an RSA private key in PEM");
@@ -212,10 +217,14 @@ std::optional<std::string> PemThumbprint(const std::string &pem) {
   }
 }
 
-std::string RandomId() {
+std::string RandomId() { return RandomIdFrom(RAND_bytes); }
+
+std::string RandomIdFrom(int (*source)(unsigned char *, int)) {
   uint8_t bytes[16];
-  if (RAND_bytes(bytes, 16) != 1) {
-    for (int i = 0; i < 16; i++) bytes[i] = static_cast<uint8_t>(i * 17);
+  // A jti that is not random is replayable. With no randomness there is no id.
+  if (!source || source(bytes, 16) != 1) {
+    ERR_clear_error();
+    throw PepError("config", "no random bytes for an identifier");
   }
   static const char *hex = "0123456789abcdef";
   std::string out(32, '0');

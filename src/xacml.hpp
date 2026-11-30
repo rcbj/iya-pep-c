@@ -143,8 +143,12 @@ std::optional<Temporal> AddSeconds(const Temporal &t, double seconds);
 Temporal NowTemporal(int64_t seconds, Shape shape);
 std::string I128ToString(__int128 v);
 
-std::optional<std::string> CompileXsd(const std::string &pattern);
-bool XsdMatch(const std::string &translated, const std::string &subject);
+// An XML Schema regex compiled once, for RE2 (src/xsd_regex.cpp).
+struct XsdRegex;
+std::optional<std::string> TranslateXsd(const std::string &pattern);
+// Null when the pattern is refused or invalid.
+std::shared_ptr<const XsdRegex> CompileXsd(const std::string &pattern);
+bool XsdMatch(const XsdRegex &compiled, const std::string &subject);
 
 enum class Cmp { Gt, Ge, Lt, Le };
 enum class Arith { Add, Subtract, Multiply };
@@ -154,7 +158,7 @@ enum class PatternKind { Dynamic, Ready, Invalid };
 
 struct Pattern {
   PatternKind kind = PatternKind::Dynamic;
-  std::shared_ptr<std::string> ready;
+  std::shared_ptr<const XsdRegex> ready;
 };
 
 enum class FuncKind {

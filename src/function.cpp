@@ -800,14 +800,13 @@ R<Bag> Call(const Func &func, const std::vector<Bag> &args) {
       if (func.pattern.kind == PatternKind::Invalid) {
         return R<Bag>::Failure(Indet::Processing("the regular expression is refused or invalid"));
       }
-      std::string translated;
-      if (func.pattern.kind == PatternKind::Ready && func.pattern.ready) translated = *func.pattern.ready;
+      std::shared_ptr<const XsdRegex> compiled;
+      if (func.pattern.kind == PatternKind::Ready && func.pattern.ready) compiled = func.pattern.ready;
       else {
-        auto compiled = CompileXsd(pattern_text.value);
+        compiled = CompileXsd(pattern_text.value);
         if (!compiled) return R<Bag>::Failure(Indet::Processing("the regular expression is refused or invalid"));
-        translated = *compiled;
       }
-      return R<Bag>::Success(Bag::Boolean(XsdMatch(translated, *written)));
+      return R<Bag>::Success(Bag::Boolean(XsdMatch(*compiled, *written)));
     }
     case FuncKind::Rfc822NameMatch: {
       if (!Arity(args, 2).ok) return R<Bag>::Failure(Arity(args, 2).error);

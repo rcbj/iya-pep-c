@@ -39,7 +39,10 @@ class SigningKey {
 
 std::optional<std::string> JwkThumbprint(const J &jwk);
 std::optional<std::string> PemThumbprint(const std::string &pem);
+// 128 random bits in hex. Throws when the randomness source fails.
 std::string RandomId();
+// RandomId over a RAND_bytes-shaped source, for the tests.
+std::string RandomIdFrom(int (*source)(unsigned char *, int));
 std::string EcPemFromSecret(const uint8_t *secret, size_t n);
 std::string RsaPem(int bits);
 

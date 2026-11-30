@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
   if (only[0] != '\0' && strcmp(only, "c_api_a_permit_is_200") != 0) return 2;
   if (iya_pep_http_status(1) != IYA_PEP_HTTP_PERMIT) return fail("a Permit is 200");
   if (iya_pep_http_status(0) != IYA_PEP_HTTP_DENY) return fail("anything else is 403");
-  if (iya_pep_decide(NULL, "alice", "read", "document", "1") != 0) return fail("a null PEP");
+  if (iya_pep_decide(NULL, "alice", "read", "document", "1") != IYA_PEP_HTTP_DENY) return fail("a null PEP is 403");
   error[0] = '\0';
   if (iya_pep_create(json, "http://127.0.0.1:9/realm/r1", "app", &pep, error, sizeof error) != 0)
     return fail(error[0] ? error : "create");
