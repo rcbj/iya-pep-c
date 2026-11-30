@@ -127,7 +127,11 @@ if(IYA_PEP_BUILD_TESTS)
     "IYA_PEP_CORPUS_DIR=\"${CMAKE_SOURCE_DIR}/src/test/resources/corpus\"")
   target_compile_options(pep_tests PRIVATE -Wno-deprecated-declarations)
 
-  add_executable(c_api_test tests/c_api_test.c)
+  add_executable(c_api_test tests/c_api_test.c tests/c_stub.cpp tests/stub.cpp)
+  target_include_directories(c_api_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(c_api_test PRIVATE iya_pep)
   set_target_properties(c_api_test PROPERTIES LINKER_LANGUAGE CXX)
 
@@ -228,5 +232,8 @@ if(IYA_PEP_BUILD_TESTS)
     iya_pep_test(pep_tests ${name} 180)
   endforeach()
 
-  iya_pep_test(c_api_test c_api_a_permit_is_200 60)
+  foreach(name c_api_a_permit_is_200 c_api_decide_json_carries_the_request_and_the_answer
+               c_api_keys_events_pull_and_status)
+    iya_pep_test(c_api_test ${name} 60)
+  endforeach()
 endif()
