@@ -1,0 +1,27 @@
+# iya-pep-c
+
+The iya-sts remote Policy Enforcement Point, embedded in a C or C++ application. One library, `iya_pep` (`iya::pep`). `include/iya/pep.hpp` is the C++ API. `include/iya_pep.h` is the C ABI; those functions call the C++ classes. Do not implement the protocol a second time behind the C header.
+
+`local` mode (the default) evaluates the bound application's cached XACML policies in process. `central` mode asks iya-sts for every decision. Only a Permit is HTTP 200. A Deny, an Unavailable, a missing policy, an unreachable PDP, a bad answer, an engine fault, and an exception while deciding are HTTP 403.
+
+Cryptography is OpenSSL (`find_package(OpenSSL)`): EC P-256, RSA, SHA-256, and the TLS trust anchor. HTTP/1.1, JSON, and the XACML engine are in this repository. No Conan.
+
+The license is the MIT License in `LICENSE`. `find_package(iya_pep)` gives `iya::pep`. Static by default; shared with `BUILD_SHARED_LIBS`. `IYA_PEP_BUILD_TESTS` defaults on only at the top level.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `include/iya/pep.hpp` | C++ classes. `Pep::Create`, `Start`, `Decide`. |
+| `include/iya_pep.h` | `iya_pep_create`, `start`, `stop`, `decide`, `destroy`, and the HTTP status. |
+| `src` | The only implementation. |
+| `src/test/resources` | The OASIS corpus and the AuthZEN table. Do not edit them. |
+| `tests` | `ctest`. One invocation per Rust test name. A stub PDP. No live iya-sts. |
+
+## Tests
+
+```bash
+docker build --target test .
+```
+
+The `test` stage runs `ctest` in Debian bookworm. GitHub Actions uses that command on `develop` and on a pull request.

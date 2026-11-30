@@ -1,0 +1,792 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+#include "iya/pep.hpp"
+
+#include "bodies.hpp"
+#include "credential.hpp"
+#include "http.hpp"
+#include "key.hpp"
+#include "local.hpp"
+#include "records.hpp"
+#include "version.hpp"
+
+#include <cctype>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+
+namespace iya::pep {
+namespace {
+
+constexpr int64_t kRecordsNs = 5000000000LL;
+constexpr int64_t kKeyCheckNs = 30000000000LL;
+constexpr int64_t kTickNs = 1000000000LL;
+constexpr int64_t kRegisterFirstNs = 2000000000LL;
+
+int64_t Mono() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t NowSeconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::optional<std::chrono::milliseconds> Since(const std::optional<int64_t> &at, int64_t now) {
+  if (!at) return std::nullopt;
+  int64_t delta = now - *at;
+  if (delta < 0) delta = 0;
+  return std::chrono::milliseconds(delta / 1000000);
+}
+
+std::optional<std::chrono::milliseconds> Until(const std::optional<int64_t> &at, int64_t now) {
+  if (!at) return std::nullopt;
+  int64_t delta = *at - now;
+  if (delta < 0) delta = 0;
+  return std::chrono::milliseconds(delta / 1000000);
+}
+
+J ParseBody(const std::string &body) {
+  if (body.empty()) return J::nul();
+  try {
+    return Parse(body);
+  } catch (const std::exception &) {
+    return J::nul();
+  }
+}
+
+std::string TextOf(const J &node, const char *field) {
+  if (node.type != JType::Object) return {};
+  const J *value = node.find(field);
+  if (!value || value->type != JType::String) return {};
+  return value->s;
+}
+
+Subject DeclaredOnly(const Subject &subject, const std::unordered_set<std::string> &roots) {
+  Subject out;
+  out.kind = subject.kind;
+  out.id = subject.id;
+  out.properties = J::obj();
+  if (subject.properties.type == JType::Object) {
+    for (const auto &kv : subject.properties.o) {
+      if (roots.count(kv.first)) out.properties.set(kv.first, kv.second);
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> ReasonOf(const J &json) {
+  if (json.type != JType::Object) return std::nullopt;
+  const J *context = json.find("context");
+  if (!context || context->type != JType::Object) return std::nullopt;
+  for (const char *key : {"reason_admin", "reason_user"}) {
+    const J *value = context->find(key);
+    if (!value || value->type == JType::Null) continue;
+    if (value->type == JType::String) {
+      if (!value->s.empty()) return value->s;
+    } else if (value->type == JType::Object) {
+      for (const auto &item : value->o) {
+        if (item.second.type == JType::String) return item.second.s;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::string RStrip(std::string text) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+  return text;
+}
+
+}  // namespace
+
+struct Pep::Impl {
+  explicit Impl(PepConfig config) : config(std::move(config)), credential(this->config), records(RandomId()) {
+    event_stream = this->config.signals ? EventStream::Down : EventStream::None;
+  }
+
+  PepConfig config;
+  Credential credential;
+  Records records;
+  bool registered = false;
+  bool service_failing = false;
+  std::mutex flags_mu;
+  struct Counters {
+    std::mutex mu;
+    uint64_t decisions = 0;
+    uint64_t allowed = 0;
+    uint64_t refused = 0;
+    uint64_t unavailable = 0;
+    uint64_t undischargeable = 0;
+    uint64_t pulls = 0;
+    uint64_t pulls_changed = 0;
+    uint64_t pull_failures = 0;
+    uint64_t heartbeats = 0;
+    uint64_t heartbeat_failures = 0;
+    uint64_t registrations = 0;
+    uint64_t events_received = 0;
+    uint64_t events_ignored = 0;
+    uint64_t permit_cache_hits = 0;
+    uint64_t decision_micros_total = 0;
+    uint64_t decision_micros_max = 0;
+    void Inc(uint64_t &slot) {
+      std::lock_guard<std::mutex> lock(mu);
+      slot += 1;
+    }
+    uint64_t Get(uint64_t slot) {
+      std::lock_guard<std::mutex> lock(mu);
+      return slot;
+    }
+  } counters;
+  std::mutex timing_mu;
+  std::optional<int64_t> started;
+  std::optional<int64_t> last_change;
+  std::optional<int64_t> last_pull;
+  std::optional<int64_t> next_pull;
+  std::optional<int64_t> last_heartbeat;
+  std::optional<int64_t> next_heartbeat;
+  std::optional<int64_t> last_event;
+  std::mutex problems_mu;
+  std::map<std::string, std::string> problems;
+  std::mutex stream_mu;
+  EventStream event_stream = EventStream::None;
+  std::mutex wake_mu;
+  std::condition_variable wake_cv;
+  bool wake_pull = false;
+  bool wake_stop = false;
+  std::mutex permits_mu;
+  std::map<std::string, std::pair<int64_t, Decision>> permits;
+  std::mutex roots_mu;
+  std::string catalogue_token;
+  std::unordered_set<std::string> subject_roots;
+  std::mutex identity_mu;
+  std::string identity;
+  std::mutex held_mu;
+  std::optional<Held> held;
+  std::mutex worker_mu;
+  std::thread worker;
+
+  void Note(const std::string &area, const std::string &problem) {
+    std::lock_guard<std::mutex> lock(problems_mu);
+    if (problem.empty()) problems.erase(area);
+    else problems[area] = problem;
+  }
+
+  std::string Caller() {
+    std::lock_guard<std::mutex> lock(identity_mu);
+    return identity.empty() ? config.name : identity;
+  }
+
+  int64_t PollPeriod() {
+    EventStream state;
+    {
+      std::lock_guard<std::mutex> lock(stream_mu);
+      state = event_stream;
+    }
+    uint64_t millis = state == EventStream::Requested ? config.fallback_poll_ms : config.poll_interval_ms;
+    return static_cast<int64_t>(millis) * 1000000LL;
+  }
+
+  J IdentityBody() {
+    J body = J::obj();
+    body.set("name", J::str(config.name));
+    body.set("kind", J::str("embedded"));
+    body.set("application", J::str(config.application));
+    body.set("mode", J::str(ModeName(config.mode)));
+    body.set("protocolVersion", J::integer(kProtocolVersion));
+    body.set("version", J::str(kUserAgent));
+    return body;
+  }
+
+  void Register() {
+    std::string url = config.Base() + "/xacml/pep/register";
+    HttpResult answer;
+    try {
+      std::string payload = Stringify(IdentityBody());
+      answer = credential.Call(Audience::Pep, "POST", url, "application/json", {}, &payload, "application/json");
+    } catch (const PepError &error) {
+      Note("register", std::string("registration: ") + error.what());
+      return;
+    }
+    if (answer.status == 200 || answer.status == 201) {
+      J json = ParseBody(answer.body);
+      std::string named = TextOf(json, "identity");
+      if (!named.empty()) {
+        std::lock_guard<std::mutex> lock(identity_mu);
+        identity = named;
+      }
+      counters.Inc(counters.registrations);
+      std::lock_guard<std::mutex> lock(flags_mu);
+      registered = true;
+      Note("register", "");
+    } else {
+      J json = ParseBody(answer.body);
+      Note("register", "registration answered " + std::to_string(answer.status) + " " + TextOf(json, "error") + " " +
+                           TextOf(json, "error_description"));
+    }
+  }
+
+  void ServiceFailed() {
+    if (config.mode == Mode::Central && config.permit_cache_ms > 0) {
+      {
+        std::lock_guard<std::mutex> lock(flags_mu);
+        service_failing = true;
+      }
+      std::lock_guard<std::mutex> lock(permits_mu);
+      permits.clear();
+    }
+  }
+
+  bool Heartbeat() {
+    std::string url = config.Base() + "/xacml/pep/heartbeat";
+    J body = IdentityBody();
+    {
+      std::lock_guard<std::mutex> lock(held_mu);
+      if (held) {
+        body.set("syncToken", J::str(held->policy_token));
+        body.set("policyCount", J::integer(static_cast<int64_t>(held->policies.len())));
+      }
+    }
+    body.set("decisions", J::integer(static_cast<int64_t>(counters.Get(counters.decisions))));
+    body.set("allowed", J::integer(static_cast<int64_t>(counters.Get(counters.allowed))));
+    body.set("refused", J::integer(static_cast<int64_t>(counters.Get(counters.refused) + counters.Get(counters.unavailable))));
+    body.set("undischargeable", J::integer(static_cast<int64_t>(counters.Get(counters.undischargeable))));
+    {
+      std::lock_guard<std::mutex> lock(stream_mu);
+      body.set("policyEvents", J::str(EventStreamName(event_stream)));
+    }
+    HttpResult answer;
+    try {
+      std::string payload = Stringify(body);
+      answer = credential.Call(Audience::Pep, "POST", url, "application/json", {}, &payload, "application/json");
+    } catch (const PepError &error) {
+      counters.Inc(counters.heartbeat_failures);
+      ServiceFailed();
+      Note("heartbeat", std::string("the heartbeat: ") + error.what());
+      return false;
+    }
+    if (answer.status == 200) {
+      counters.Inc(counters.heartbeats);
+      {
+        std::lock_guard<std::mutex> lock(timing_mu);
+        last_heartbeat = Mono();
+      }
+      Note("heartbeat", "");
+      J json = ParseBody(answer.body);
+      const J *current = json.type == JType::Object ? json.find("current") : nullptr;
+      return current && current->type == JType::Bool && !current->b;
+    }
+    counters.Inc(counters.heartbeat_failures);
+    if (answer.status == 404) {
+      std::lock_guard<std::mutex> lock(flags_mu);
+      registered = false;
+      return false;
+    }
+    ServiceFailed();
+    Note("heartbeat", "the heartbeat answered " + std::to_string(answer.status));
+    return false;
+  }
+
+  bool PullResult() {
+    if (config.mode == Mode::Local) {
+      const Held *current = nullptr;
+      std::optional<Held> copy;
+      {
+        std::lock_guard<std::mutex> lock(held_mu);
+        if (held) {
+          copy = *held;
+          current = &*copy;
+        }
+      }
+      iya::pep::Pull fresh = PullPolicies(credential, config.Base(), config.name, current);
+      if (fresh.held) {
+        std::lock_guard<std::mutex> lock(held_mu);
+        held = std::move(fresh.held);
+      }
+      return fresh.changed;
+    }
+    std::string token;
+    {
+      std::lock_guard<std::mutex> lock(roots_mu);
+      token = catalogue_token;
+    }
+    std::optional<FreshRoots> fresh = PullSubjectRoots(credential, config.Base(), token);
+    if (fresh) {
+      std::lock_guard<std::mutex> lock(roots_mu);
+      catalogue_token = fresh->token;
+      subject_roots = std::move(fresh->roots);
+    }
+    return fresh.has_value();
+  }
+
+  bool PullCounted() {
+    bool changed = false;
+    try {
+      changed = PullResult();
+    } catch (const PepError &) {
+      counters.Inc(counters.pull_failures);
+      throw;
+    }
+    int64_t now = Mono();
+    counters.Inc(counters.pulls);
+    std::lock_guard<std::mutex> lock(timing_mu);
+    last_pull = now;
+    if (changed) {
+      counters.Inc(counters.pulls_changed);
+      last_change = now;
+    }
+    return changed;
+  }
+
+  void Pull() {
+    try {
+      PullCounted();
+      Note("pull", "");
+    } catch (const PepError &error) {
+      Note("pull", std::string("the pull: ") + error.what());
+    }
+  }
+
+  void ShipRecords() {
+    if (records.Queued() == 0) return;
+    try {
+      records.Ship(credential, config.Base() + "/admin-api/pep-audit");
+      Note("records", "");
+    } catch (const PepError &error) {
+      Note("records", std::string("the decision records: ") + error.what());
+    }
+  }
+
+  void Run() {
+    int64_t now = Mono();
+    int64_t next_beat = now;
+    int64_t next_records = now + kRecordsNs;
+    int64_t next_key = now + kKeyCheckNs;
+    int64_t next_register = now;
+    int64_t register_retry = kRegisterFirstNs;
+    int64_t register_max = static_cast<int64_t>(config.heartbeat_interval_ms) * 1000000LL;
+    if (register_max < kRegisterFirstNs) register_max = kRegisterFirstNs;
+    int64_t next_policy = now + PollPeriod();
+    while (true) {
+      bool pull_asked = false;
+      {
+        std::unique_lock<std::mutex> lock(wake_mu);
+        int64_t deadline = Mono() + kTickNs;
+        while (!wake_stop && !wake_pull && Mono() < deadline) {
+          int64_t remain = deadline - Mono();
+          if (remain <= 0) break;
+          wake_cv.wait_for(lock, std::chrono::nanoseconds(remain));
+        }
+        if (wake_stop) break;
+        pull_asked = wake_pull;
+        wake_pull = false;
+      }
+      now = Mono();
+      if (now >= next_key) {
+        next_key = now + kKeyCheckNs;
+        try {
+          credential.ReloadKey();
+          Note("key", "");
+        } catch (const PepError &error) {
+          Note("key", std::string("the assertion key: ") + error.what());
+        }
+      }
+      bool is_registered = false;
+      {
+        std::lock_guard<std::mutex> lock(flags_mu);
+        is_registered = registered;
+      }
+      if (!is_registered && now >= next_register) {
+        Register();
+        {
+          std::lock_guard<std::mutex> lock(flags_mu);
+          is_registered = registered;
+        }
+        if (is_registered) register_retry = kRegisterFirstNs;
+        else {
+          next_register = now + register_retry;
+          register_retry = register_retry * 2;
+          if (register_retry > register_max) register_retry = register_max;
+        }
+      }
+      int64_t period = PollPeriod();
+      if (next_policy > now + period) next_policy = now + period;
+      bool pull_due = pull_asked || now >= next_policy;
+      if (now >= next_beat) {
+        next_beat = now + static_cast<int64_t>(config.heartbeat_interval_ms) * 1000000LL;
+        pull_due = Heartbeat() || pull_due;
+      }
+      if (pull_due) {
+        next_policy = Mono() + PollPeriod();
+        Pull();
+      }
+      if (now >= next_records) {
+        next_records = now + kRecordsNs;
+        ShipRecords();
+      }
+      std::lock_guard<std::mutex> lock(timing_mu);
+      next_pull = next_policy;
+      next_heartbeat = next_beat;
+    }
+    ShipRecords();
+  }
+
+  Decision DecideCentral(const Subject &subject, const Access &access) {
+    std::unordered_set<std::string> roots;
+    {
+      std::lock_guard<std::mutex> lock(roots_mu);
+      roots = subject_roots;
+    }
+    J body = EvaluationBody(DeclaredOnly(subject, roots), access, config.application,
+                            config.supported_obligations.empty() ? nullptr : &config.supported_obligations);
+    uint64_t cache_for = config.permit_cache_ms;
+    std::string cache_key = Stringify(body);
+    bool failing = false;
+    {
+      std::lock_guard<std::mutex> lock(flags_mu);
+      failing = service_failing;
+    }
+    if (cache_for > 0 && !failing) {
+      std::lock_guard<std::mutex> lock(permits_mu);
+      auto found = permits.find(cache_key);
+      if (found != permits.end()) {
+        int64_t elapsed = (Mono() - found->second.first) / 1000000;
+        if (elapsed < static_cast<int64_t>(cache_for)) {
+          counters.Inc(counters.permit_cache_hits);
+          return found->second.second;
+        }
+        permits.erase(found);
+      }
+    }
+    std::string url = config.Base() + "/access/v1/evaluation";
+    HttpResult answer;
+    try {
+      std::string payload = Stringify(body);
+      answer = credential.Call(Audience::Access, "POST", url, "application/json", {}, &payload, "application/json");
+    } catch (const PepError &error) {
+      ServiceFailed();
+      return Decision::Unavailable(std::string("the service could not be asked: ") + error.what());
+    }
+    J json = ParseBody(answer.body);
+    if (json.type != JType::Object) json = J::obj();
+    const J *said = json.find("decision");
+    Decision decision = Decision::Unavailable("");
+    if (answer.status == 200 && said && said->type == JType::Bool && said->b) {
+      std::vector<Obligation> obligations;
+      std::vector<Obligation> advice;
+      const J *context = json.find("context");
+      if (context && context->type == JType::Object) {
+        const J *listed = context->find("obligations");
+        if (listed && listed->type == JType::Array) {
+          for (const J &item : listed->a) {
+            if (auto obligation = ObligationFrom(item)) obligations.push_back(*obligation);
+          }
+        }
+        const J *advice_list = context->find("advice");
+        if (advice_list && advice_list->type == JType::Array) {
+          for (const J &item : advice_list->a) {
+            if (auto obligation = AdviceFrom(item)) advice.push_back(*obligation);
+          }
+        }
+      }
+      decision = Decision::Permit(std::move(obligations), std::move(advice));
+    } else if (answer.status == 200 && said && said->type == JType::Bool) {
+      const J *context = json.find("context");
+      const J *undischargeable = context && context->type == JType::Object ? context->find("undischargeable_obligations") : nullptr;
+      if (undischargeable && undischargeable->type == JType::Array && !undischargeable->a.empty()) {
+        counters.Inc(counters.undischargeable);
+      }
+      std::optional<std::string> why = ReasonOf(json);
+      decision = Decision::Deny(why ? *why : "the service denied the access");
+    } else if (answer.status == 400) {
+      std::string error = TextOf(json, "error");
+      if (error.empty()) error = TextOf(json, "code");
+      std::string description = TextOf(json, "error_description");
+      if (description.empty()) description = TextOf(json, "message");
+      decision = Decision::Deny(RStrip("the service refused the evaluation: " + error + " " + description));
+    } else {
+      ServiceFailed();
+      decision = Decision::Unavailable("the service answered " + std::to_string(answer.status) + " to the evaluation");
+    }
+    if (decision.kind != DecisionKind::Unavailable) {
+      std::lock_guard<std::mutex> lock(flags_mu);
+      service_failing = false;
+    }
+    if (cache_for > 0 && decision.IsPermit()) {
+      std::lock_guard<std::mutex> lock(permits_mu);
+      permits[cache_key] = {Mono(), decision};
+    }
+    return decision;
+  }
+
+  Decision DecideHeld(const Subject &subject, const Access &access) {
+    std::optional<Held> current;
+    {
+      std::lock_guard<std::mutex> lock(held_mu);
+      current = held;
+    }
+    if (!current) return Decision::Unavailable("no policy is held yet");
+    std::unordered_set<std::string> roots;
+    for (const Row &row : current->catalogue.rows) {
+      if (row.object == "subject") roots.insert(RootOf(row.property));
+    }
+    J body = EvaluationBody(DeclaredOnly(subject, roots), access, config.application,
+                            config.supported_obligations.empty() ? nullptr : &config.supported_obligations);
+    bool fga = false;
+    for (const std::string &one : current->catalogue.fga_applications)
+      if (one == config.application) fga = true;
+    Trusted trusted;
+    trusted.realm = config.Realm();
+    trusted.caller = Caller();
+    trusted.application = config.application;
+    trusted.fga = fga;
+    Made made = DecideLocal(credential, config.Base(), *current, body, trusted, subject.id, subject.kind == "application", NowSeconds());
+    if (made.outcome) {
+      if (!made.outcome->undischargeable.empty()) counters.Inc(counters.undischargeable);
+      if (config.decision_records) {
+        J record = J::obj();
+        record.set("kind", J::str("authzen"));
+        record.set("endpoint", J::str("evaluation"));
+        record.set("decision", J::str(engine::DecisionName(made.outcome->xacml_decision)));
+        record.set("allowed", J::boolean(made.decision.IsPermit()));
+        record.set("fault", J::boolean(made.outcome->fault));
+        record.set("subject", J::str(subject.id));
+        record.set("subjectType", J::str(subject.kind));
+        record.set("resource", J::str(access.resource_type + ":" + access.resource_id));
+        record.set("action", J::str(access.action));
+        record.set("application", J::str(config.application));
+        record.set("caller", J::str(config.name));
+        record.set("bias", J::str("deny-biased"));
+        record.set("why", J::str(made.outcome->why));
+        J discharged = J::arr();
+        for (const std::string &one : made.outcome->discharged) discharged.a.push_back(J::str(one));
+        J undischargeable = J::arr();
+        for (const std::string &one : made.outcome->undischargeable) undischargeable.a.push_back(J::str(one));
+        record.set("discharged", std::move(discharged));
+        record.set("undischargeable", std::move(undischargeable));
+        records.Push(std::move(record));
+      }
+    }
+    return made.decision;
+  }
+};
+
+Decision Guarded(const std::function<Decision()> &decide, const std::function<void(const std::string &)> &note) {
+  try {
+    return decide();
+  } catch (const std::exception &thrown) {
+    std::string what = thrown.what();
+    if (what.empty()) what = "a panic";
+    std::string why = "the PEP failed while deciding: " + what;
+    if (note) note(why);
+    return Decision::Unavailable(why);
+  }
+}
+
+Pep::Pep(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+Pep::~Pep() {
+  if (impl_) Stop();
+}
+
+Pep::Pep(Pep &&) noexcept = default;
+Pep &Pep::operator=(Pep &&) noexcept = default;
+
+Pep Pep::Create(PepConfig config) {
+  config.Validate();
+  CheckTlsCa(config.tls_ca);
+  return Pep(std::make_shared<Impl>(std::move(config)));
+}
+
+const PepConfig &Pep::Config() const { return impl_->config; }
+
+std::string Pep::KeyThumbprint() const { return impl_->credential.Thumbprint(); }
+
+bool Pep::ReloadKey() { return impl_->credential.ReloadKey(); }
+
+void Pep::Start() {
+  std::lock_guard<std::mutex> lock(impl_->worker_mu);
+  if (impl_->worker.joinable()) return;
+  {
+    std::lock_guard<std::mutex> wake(impl_->wake_mu);
+    impl_->wake_stop = false;
+    impl_->wake_pull = false;
+  }
+  {
+    std::lock_guard<std::mutex> timing(impl_->timing_mu);
+    impl_->started = Mono();
+  }
+  impl_->Register();
+  impl_->Pull();
+  try {
+    impl_->worker = std::thread([impl = impl_] { impl->Run(); });
+  } catch (const std::exception &error) {
+    throw PepError("config", std::string("the PEP's thread could not start: ") + error.what());
+  }
+}
+
+void Pep::Stop() {
+  std::thread thread;
+  {
+    std::lock_guard<std::mutex> lock(impl_->worker_mu);
+    if (!impl_->worker.joinable()) return;
+    thread = std::move(impl_->worker);
+  }
+  {
+    std::lock_guard<std::mutex> wake(impl_->wake_mu);
+    impl_->wake_stop = true;
+    impl_->wake_cv.notify_all();
+  }
+  thread.join();
+}
+
+Decision Pep::Decide(const Subject &subject, const Access &access) {
+  int64_t began = Mono();
+  Decision decision = Guarded(
+      [&] {
+        if (impl_->config.mode == Mode::Central) return impl_->DecideCentral(subject, access);
+        return impl_->DecideHeld(subject, access);
+      },
+      [&](const std::string &why) { impl_->Note("decide", why); });
+  int64_t micros = (Mono() - began) / 1000;
+  if (micros < 0) micros = INT64_MAX;
+  {
+    std::lock_guard<std::mutex> lock(impl_->counters.mu);
+    impl_->counters.decision_micros_total += static_cast<uint64_t>(micros);
+    if (static_cast<uint64_t>(micros) > impl_->counters.decision_micros_max) {
+      impl_->counters.decision_micros_max = static_cast<uint64_t>(micros);
+    }
+  }
+  impl_->counters.Inc(impl_->counters.decisions);
+  if (decision.kind == DecisionKind::Permit) impl_->counters.Inc(impl_->counters.allowed);
+  else if (decision.kind == DecisionKind::Deny) impl_->counters.Inc(impl_->counters.refused);
+  else impl_->counters.Inc(impl_->counters.unavailable);
+  return decision;
+}
+
+bool Pep::OnPolicyEvent(const J &payload) {
+  if (payload.type == JType::Object) {
+    const J *pep = payload.find("pep");
+    if (pep && pep->type == JType::String && pep->s != impl_->config.name) {
+      impl_->counters.Inc(impl_->counters.events_ignored);
+      return false;
+    }
+  }
+  impl_->counters.Inc(impl_->counters.events_received);
+  {
+    std::lock_guard<std::mutex> lock(impl_->timing_mu);
+    impl_->last_event = Mono();
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->permits_mu);
+    impl_->permits.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->wake_mu);
+    impl_->wake_pull = true;
+    impl_->wake_cv.notify_all();
+  }
+  return true;
+}
+
+void Pep::SetEventStream(EventStream state) {
+  std::lock_guard<std::mutex> lock(impl_->stream_mu);
+  impl_->event_stream = state;
+}
+
+void Pep::PullNow() { impl_->PullCounted(); }
+
+Status Pep::GetStatus() const {
+  bool running = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->worker_mu);
+    running = impl_->worker.joinable();
+  }
+  std::optional<Held> current;
+  {
+    std::lock_guard<std::mutex> lock(impl_->held_mu);
+    current = impl_->held;
+  }
+  Status status;
+  status.name = impl_->config.name;
+  status.mode = impl_->config.mode;
+  status.application = impl_->config.application;
+  status.holds_policy = current.has_value();
+  status.policy_count = current ? current->policies.len() : 0;
+  status.sync_token = current ? current->policy_token : "";
+  if (current) {
+    status.catalogue_token = current->catalogue_token;
+    std::unordered_set<std::string> roots;
+    for (const Row &row : current->catalogue.rows)
+      if (row.object == "subject") roots.insert(RootOf(row.property));
+    status.catalogue_subject_properties = roots.size();
+  } else {
+    std::lock_guard<std::mutex> lock(impl_->roots_mu);
+    status.catalogue_token = impl_->catalogue_token;
+    status.catalogue_subject_properties = impl_->subject_roots.size();
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->flags_mu);
+    status.registered = impl_->registered;
+  }
+  status.running = running;
+  status.decisions = impl_->counters.Get(impl_->counters.decisions);
+  status.allowed = impl_->counters.Get(impl_->counters.allowed);
+  status.refused = impl_->counters.Get(impl_->counters.refused);
+  status.unavailable = impl_->counters.Get(impl_->counters.unavailable);
+  status.undischargeable = impl_->counters.Get(impl_->counters.undischargeable);
+  status.records_queued = impl_->records.Queued();
+  status.key_thumbprint = impl_->credential.Thumbprint();
+  {
+    std::lock_guard<std::mutex> lock(impl_->problems_mu);
+    std::string joined;
+    for (const auto &kv : impl_->problems) {
+      if (!joined.empty()) joined += "; ";
+      joined += kv.second;
+    }
+    status.last_error = joined;
+  }
+  status.pdp_url = impl_->config.Base();
+  status.protocol_version = kProtocolVersion;
+  {
+    std::lock_guard<std::mutex> lock(impl_->stream_mu);
+    status.event_stream = impl_->event_stream;
+  }
+  int64_t now = Mono();
+  {
+    std::lock_guard<std::mutex> lock(impl_->timing_mu);
+    status.uptime = Since(impl_->started, now);
+    status.since_policy_update = Since(impl_->last_change, now);
+    status.since_last_pull = Since(impl_->last_pull, now);
+    status.until_next_pull = running ? Until(impl_->next_pull, now) : std::nullopt;
+    status.since_last_heartbeat = Since(impl_->last_heartbeat, now);
+    status.until_next_heartbeat = running ? Until(impl_->next_heartbeat, now) : std::nullopt;
+    status.since_last_event = Since(impl_->last_event, now);
+  }
+  status.pulls = impl_->counters.Get(impl_->counters.pulls);
+  status.pulls_changed = impl_->counters.Get(impl_->counters.pulls_changed);
+  status.pull_failures = impl_->counters.Get(impl_->counters.pull_failures);
+  status.heartbeats = impl_->counters.Get(impl_->counters.heartbeats);
+  status.heartbeat_failures = impl_->counters.Get(impl_->counters.heartbeat_failures);
+  status.registrations = impl_->counters.Get(impl_->counters.registrations);
+  status.events_received = impl_->counters.Get(impl_->counters.events_received);
+  status.events_ignored = impl_->counters.Get(impl_->counters.events_ignored);
+  auto shipped = impl_->records.Counts();
+  status.records_shipped = shipped.first;
+  status.records_dropped = shipped.second;
+  {
+    std::lock_guard<std::mutex> lock(impl_->permits_mu);
+    status.permit_cache_entries = impl_->permits.size();
+  }
+  status.permit_cache_hits = impl_->counters.Get(impl_->counters.permit_cache_hits);
+  uint64_t total = impl_->counters.Get(impl_->counters.decision_micros_total);
+  status.mean_decision_micros = status.decisions == 0 ? 0 : total / status.decisions;
+  status.max_decision_micros = impl_->counters.Get(impl_->counters.decision_micros_max);
+  return status;
+}
+
+}  // namespace iya::pep
