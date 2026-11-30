@@ -116,6 +116,7 @@ if(IYA_PEP_BUILD_TESTS)
     tests/pep_main.cpp
     tests/unit_tests.cpp
     tests/live_tests.cpp
+    tests/concurrency_tests.cpp
     tests/stub.cpp)
   target_include_directories(pep_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -230,6 +231,25 @@ if(IYA_PEP_BUILD_TESTS)
     a_stream_that_is_down_or_not_yet_reported_means_polling)
   foreach(name ${IYA_LIVE_TESTS})
     iya_pep_test(pep_tests ${name} 180)
+  endforeach()
+
+  # The concurrency suite (tests/concurrency_tests.cpp); tests/tsan.sh runs it,
+  # with everything else, under ThreadSanitizer.
+  set(IYA_CONCURRENCY_TESTS
+    concurrency_permit_cache_is_an_lru_with_expiry
+    concurrency_permit_cache_refuses_a_permit_from_before_a_clear
+    concurrency_permit_cache_holds_its_cap_under_concurrent_inserts
+    concurrency_permit_cache_max_entries_is_validated
+    concurrency_the_pep_keeps_at_most_max_entries_permits
+    concurrency_a_policy_event_during_a_decision_leaves_no_stale_permit
+    concurrency_parallel_central_decides_get_their_own_subjects_answer
+    concurrency_parallel_local_decides_get_their_own_subjects_answer
+    concurrency_concurrent_pulls_never_install_an_older_policy
+    concurrency_lowercasing_leaves_the_host_locale_alone
+    concurrency_start_does_not_hold_its_lock_across_the_network
+    concurrency_start_and_stop_from_many_threads)
+  foreach(name ${IYA_CONCURRENCY_TESTS})
+    iya_pep_test(pep_tests ${name} 120)
   endforeach()
 
   foreach(name c_api_a_permit_is_200 c_api_decide_json_carries_the_request_and_the_answer

@@ -218,6 +218,9 @@ Reply Answer(const Seen &seen, Script &script, uint32_t &tokens, bool &nonce_ask
     if (!script.evaluations.empty()) {
       one = std::move(script.evaluations.front());
       script.evaluations.pop_front();
+    } else if (script.evaluation_by_body) {
+      one.status = 200;
+      one.body = script.evaluation_by_body(seen.Json());
     } else {
       one.status = script.evaluation_status;
       one.body = script.evaluation_body;

@@ -23,6 +23,8 @@ inline constexpr uint64_t kDefaultFallbackPollMs = 300000;
 inline constexpr uint64_t kDefaultHeartbeatIntervalMs = 30000;
 inline constexpr uint64_t kDefaultTimeoutMs = 10000;
 inline constexpr uint64_t kMaxPermitCacheMs = 60000;
+inline constexpr uint64_t kDefaultPermitCacheMaxEntries = 10000;
+inline constexpr uint64_t kMaxPermitCacheMaxEntries = 1000000;
 inline constexpr uint32_t kProtocolVersion = 1;
 inline constexpr const char *kPoliciesChangedEvent = "urn:iya:sts:secevent:event-type:pep-policies-changed";
 
@@ -49,6 +51,7 @@ struct PepConfig {
   uint64_t heartbeat_interval_ms = kDefaultHeartbeatIntervalMs;
   bool decision_records = true;
   uint64_t permit_cache_ms = 0;
+  uint64_t permit_cache_max_entries = kDefaultPermitCacheMaxEntries;
   bool signals = false;
   std::vector<std::string> supported_obligations;
   std::string tls_ca;

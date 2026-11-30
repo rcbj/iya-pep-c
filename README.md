@@ -28,10 +28,24 @@ In both modes the PEP registers itself, sends a heartbeat, and ships decision re
 | `heartbeatIntervalMs` | `30000` | The heartbeat's period (1000 to 86400000). |
 | `decisionRecords` | `true` | Ship a record of each decision to the service. |
 | `permitCacheMs` | `0` | `central` only: how long a Permit is reused, at most 60000. `0` is no cache. |
+| `permitCacheMaxEntries` | `10000` | `central` only: the most Permits the cache holds (1 to 1000000). It is a least-recently-used cache: a hit makes an entry the most recent, and a Permit over the cap evicts the least recent. Expired Permits are dropped when read, on each insert and on the worker's tick. |
 | `signals` | `false` | The host forwards `pep-policies-changed` events from its Shared Signals stream. |
 | `supportedObligations` | `[]` | The obligation types the host discharges. |
 | `tlsCa` | the system's | PEM file of the trust anchors for the service's TLS certificate. |
 | `timeoutMs` | `10000` | Each HTTP call's timeout (100 to 86400000). |
+
+## Thread safety
+
+One `Pep` (or one `iya_pep *`) is meant to be shared by every request thread of the application: `Decide`, `iya_pep_decide`, `iya_pep_decide_json`, `GetStatus`, `iya_pep_status_json`, `OnPolicyEvent`, `SetEventStream`, `PullNow`, `ReloadKey` and the thumbprints may be called from any number of threads at once.
+
+- A decision never waits for a pull or for another decision. In `local` mode the held policy set is published whole and replaced, never changed in place; a decision evaluates the set it started with. Pulls run one at a time, so an older set is never installed over a newer one.
+- In `central` mode the Permit cache is keyed by the whole evaluation request, the subject's id and claims included, so one subject's Permit is never another's. A Permit evaluated before a `pep-policies-changed` event, or before a failed evaluation or heartbeat drops the cache, is not cached after it.
+- `Start` and `Stop` may be called from any thread. `Start` registers and pulls without blocking `GetStatus` or `Stop`; a `Stop` during a `Start` waits for it and leaves nothing running; after `Stop` returns the PEP's thread has ended.
+- `Create` is the one call that must finish before the object is shared, and `iya_pep_destroy` (or the `Pep`'s destructor) must not race with any other call on the same object.
+- The library never reads or changes the process's locale (`setlocale`) or any other process-wide state.
+- Every string the C API returns is the caller's, freed with `iya_pep_string_free`; none points into the `iya_pep` handle.
+
+The concurrency tests (`tests/concurrency_tests.cpp`, named `concurrency_*`) and a ThreadSanitizer build of the whole suite (`tests/tsan.sh`) run in `docker build --target test .` and in CI.
 
 ## The C API
 

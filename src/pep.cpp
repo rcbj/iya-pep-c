@@ -8,6 +8,7 @@
 #include "http.hpp"
 #include "key.hpp"
 #include "local.hpp"
+#include "permit_cache.hpp"
 #include "records.hpp"
 #include "version.hpp"
 
@@ -16,6 +17,7 @@
 #include <climits>
 #include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -105,7 +107,11 @@ std::string RStrip(std::string text) {
 }  // namespace
 
 struct Pep::Impl {
-  explicit Impl(PepConfig config) : config(std::move(config)), credential(this->config), records(RandomId()) {
+  explicit Impl(PepConfig config)
+      : config(std::move(config)),
+        credential(this->config),
+        records(RandomId()),
+        permits(this->config.permit_cache_ms, static_cast<size_t>(this->config.permit_cache_max_entries)) {
     event_stream = this->config.signals ? EventStream::Down : EventStream::None;
   }
 
@@ -137,7 +143,8 @@ struct Pep::Impl {
       std::lock_guard<std::mutex> lock(mu);
       slot += 1;
     }
-    uint64_t Get(uint64_t slot) {
+    // By reference: the read must happen under the lock, not at the call.
+    uint64_t Get(const uint64_t &slot) {
       std::lock_guard<std::mutex> lock(mu);
       return slot;
     }
@@ -158,17 +165,32 @@ struct Pep::Impl {
   std::condition_variable wake_cv;
   bool wake_pull = false;
   bool wake_stop = false;
-  std::mutex permits_mu;
-  std::map<std::string, std::pair<int64_t, Decision>> permits;
+  PermitCache permits;
   std::mutex roots_mu;
   std::string catalogue_token;
   std::unordered_set<std::string> subject_roots;
   std::mutex identity_mu;
   std::string identity;
+  // The held policy is published whole and never changed in place: a decision
+  // takes the pointer under held_mu and evaluates without the lock or a copy.
   std::mutex held_mu;
-  std::optional<Held> held;
+  std::shared_ptr<const Held> held;
+  // One pull at a time (the worker's and PullNow's), so a slower pull that
+  // started earlier can never install an older policy over a newer one.
+  std::mutex pull_mu;
+  // worker_mu guards worker, starting, start_cancelled and stopping. It is never held
+  // across a network call.
   std::mutex worker_mu;
+  std::condition_variable worker_cv;
   std::thread worker;
+  bool starting = false;
+  bool start_cancelled = false;
+  bool stopping = false;
+
+  std::shared_ptr<const Held> Current() {
+    std::lock_guard<std::mutex> lock(held_mu);
+    return held;
+  }
 
   void Note(const std::string &area, const std::string &problem) {
     std::lock_guard<std::mutex> lock(problems_mu);
@@ -239,20 +261,16 @@ struct Pep::Impl {
         std::lock_guard<std::mutex> lock(flags_mu);
         service_failing = true;
       }
-      std::lock_guard<std::mutex> lock(permits_mu);
-      permits.clear();
+      permits.Clear();
     }
   }
 
   bool Heartbeat() {
     std::string url = config.Base() + "/xacml/pep/heartbeat";
     J body = IdentityBody();
-    {
-      std::lock_guard<std::mutex> lock(held_mu);
-      if (held) {
-        body.set("syncToken", J::str(held->policy_token));
-        body.set("policyCount", J::integer(static_cast<int64_t>(held->policies.len())));
-      }
+    if (std::shared_ptr<const Held> current = Current()) {
+      body.set("syncToken", J::str(current->policy_token));
+      body.set("policyCount", J::integer(static_cast<int64_t>(current->policies.len())));
     }
     body.set("decisions", J::integer(static_cast<int64_t>(counters.Get(counters.decisions))));
     body.set("allowed", J::integer(static_cast<int64_t>(counters.Get(counters.allowed))));
@@ -300,20 +318,14 @@ struct Pep::Impl {
   }
 
   bool PullResult() {
+    std::lock_guard<std::mutex> one_pull(pull_mu);
     if (config.mode == Mode::Local) {
-      const Held *current = nullptr;
-      std::optional<Held> copy;
-      {
-        std::lock_guard<std::mutex> lock(held_mu);
-        if (held) {
-          copy = *held;
-          current = &*copy;
-        }
-      }
-      iya::pep::Pull fresh = PullPolicies(credential, config.Base(), config.name, current);
+      std::shared_ptr<const Held> current = Current();
+      iya::pep::Pull fresh = PullPolicies(credential, config.Base(), config.name, current.get());
       if (fresh.held) {
+        std::shared_ptr<const Held> next = std::make_shared<const Held>(std::move(*fresh.held));
         std::lock_guard<std::mutex> lock(held_mu);
-        held = std::move(fresh.held);
+        held = std::move(next);
       }
       return fresh.changed;
     }
@@ -450,6 +462,7 @@ struct Pep::Impl {
         next_records = now + kRecordsNs;
         ShipRecords();
       }
+      if (config.permit_cache_ms > 0) permits.Sweep(Mono());
       std::lock_guard<std::mutex> lock(timing_mu);
       next_pull = next_policy;
       next_heartbeat = next_beat;
@@ -467,21 +480,18 @@ struct Pep::Impl {
                             config.supported_obligations.empty() ? nullptr : &config.supported_obligations);
     uint64_t cache_for = config.permit_cache_ms;
     std::string cache_key = Stringify(body);
+    // Taken before the service is asked: a policy-change event or a failure
+    // after this point makes the answer unfit for the cache.
+    uint64_t generation = permits.Generation();
     bool failing = false;
     {
       std::lock_guard<std::mutex> lock(flags_mu);
       failing = service_failing;
     }
     if (cache_for > 0 && !failing) {
-      std::lock_guard<std::mutex> lock(permits_mu);
-      auto found = permits.find(cache_key);
-      if (found != permits.end()) {
-        int64_t elapsed = (Mono() - found->second.first) / 1000000;
-        if (elapsed < static_cast<int64_t>(cache_for)) {
-          counters.Inc(counters.permit_cache_hits);
-          return found->second.second;
-        }
-        permits.erase(found);
+      if (std::optional<Decision> cached = permits.Get(cache_key, Mono())) {
+        counters.Inc(counters.permit_cache_hits);
+        return *cached;
       }
     }
     std::string url = config.Base() + "/access/v1/evaluation";
@@ -538,19 +548,12 @@ struct Pep::Impl {
       std::lock_guard<std::mutex> lock(flags_mu);
       service_failing = false;
     }
-    if (cache_for > 0 && decision.IsPermit()) {
-      std::lock_guard<std::mutex> lock(permits_mu);
-      permits[cache_key] = {Mono(), decision};
-    }
+    if (cache_for > 0 && decision.IsPermit()) permits.Put(cache_key, decision, Mono(), generation);
     return decision;
   }
 
   Decision DecideHeld(const Subject &subject, const Access &access) {
-    std::optional<Held> current;
-    {
-      std::lock_guard<std::mutex> lock(held_mu);
-      current = held;
-    }
+    std::shared_ptr<const Held> current = Current();
     if (!current) return Decision::Unavailable("no policy is held yet");
     std::unordered_set<std::string> roots;
     for (const Row &row : current->catalogue.rows) {
@@ -660,23 +663,46 @@ std::string Pep::KeyThumbprint() const { return impl_->credential.Thumbprint(); 
 
 bool Pep::ReloadKey() { return impl_->credential.ReloadKey(); }
 
+// Start registers and pulls without holding worker_mu, so GetStatus and Stop
+// are never blocked behind the network. A second Start while one is starting or
+// running does nothing. A Stop while Start is registering cancels it: Stop waits
+// for that Start to finish, and no worker is left running. A Start during a
+// Stop waits for the old worker to end before it resets the wake flags, which
+// that worker is still reading.
 void Pep::Start() {
-  std::lock_guard<std::mutex> lock(impl_->worker_mu);
-  if (impl_->worker.joinable()) return;
   {
-    std::lock_guard<std::mutex> wake(impl_->wake_mu);
-    impl_->wake_stop = false;
-    impl_->wake_pull = false;
+    std::unique_lock<std::mutex> lock(impl_->worker_mu);
+    impl_->worker_cv.wait(lock, [this] { return !impl_->stopping; });
+    if (impl_->worker.joinable() || impl_->starting) return;
+    impl_->starting = true;
+    impl_->start_cancelled = false;
   }
-  {
-    std::lock_guard<std::mutex> timing(impl_->timing_mu);
-    impl_->started = Mono();
-  }
-  impl_->Register();
-  impl_->Pull();
+  auto finish = [this](bool spawn) {
+    std::lock_guard<std::mutex> lock(impl_->worker_mu);
+    bool cancelled = impl_->start_cancelled;
+    impl_->starting = false;
+    impl_->start_cancelled = false;
+    if (spawn && !cancelled) impl_->worker = std::thread([impl = impl_] { impl->RunContained(); });
+    impl_->worker_cv.notify_all();
+  };
   try {
-    impl_->worker = std::thread([impl = impl_] { impl->RunContained(); });
+    {
+      std::lock_guard<std::mutex> wake(impl_->wake_mu);
+      impl_->wake_stop = false;
+      impl_->wake_pull = false;
+    }
+    {
+      std::lock_guard<std::mutex> timing(impl_->timing_mu);
+      impl_->started = Mono();
+    }
+    impl_->Register();
+    impl_->Pull();
+    finish(true);
   } catch (const std::exception &error) {
+    try {
+      finish(false);
+    } catch (...) {
+    }
     throw PepError("config", std::string("the PEP's thread could not start: ") + error.what());
   }
 }
@@ -684,9 +710,19 @@ void Pep::Start() {
 void Pep::Stop() {
   std::thread thread;
   {
-    std::lock_guard<std::mutex> lock(impl_->worker_mu);
+    std::unique_lock<std::mutex> lock(impl_->worker_mu);
+    if (impl_->starting) {
+      impl_->start_cancelled = true;
+      impl_->worker_cv.wait(lock, [this] { return !impl_->starting; });
+    }
+    if (impl_->stopping) {
+      // Another Stop is joining the worker: return once it has ended.
+      impl_->worker_cv.wait(lock, [this] { return !impl_->stopping; });
+      return;
+    }
     if (!impl_->worker.joinable()) return;
     thread = std::move(impl_->worker);
+    impl_->stopping = true;
   }
   {
     std::lock_guard<std::mutex> wake(impl_->wake_mu);
@@ -694,6 +730,9 @@ void Pep::Stop() {
     impl_->wake_cv.notify_all();
   }
   thread.join();
+  std::lock_guard<std::mutex> lock(impl_->worker_mu);
+  impl_->stopping = false;
+  impl_->worker_cv.notify_all();
 }
 
 Decision Pep::Decide(const Subject &subject, const Access &access) {
@@ -733,10 +772,7 @@ bool Pep::OnPolicyEvent(const J &payload) {
     std::lock_guard<std::mutex> lock(impl_->timing_mu);
     impl_->last_event = Mono();
   }
-  {
-    std::lock_guard<std::mutex> lock(impl_->permits_mu);
-    impl_->permits.clear();
-  }
+  impl_->permits.Clear();
   {
     std::lock_guard<std::mutex> lock(impl_->wake_mu);
     impl_->wake_pull = true;
@@ -758,16 +794,12 @@ Status Pep::GetStatus() const {
     std::lock_guard<std::mutex> lock(impl_->worker_mu);
     running = impl_->worker.joinable();
   }
-  std::optional<Held> current;
-  {
-    std::lock_guard<std::mutex> lock(impl_->held_mu);
-    current = impl_->held;
-  }
+  std::shared_ptr<const Held> current = impl_->Current();
   Status status;
   status.name = impl_->config.name;
   status.mode = impl_->config.mode;
   status.application = impl_->config.application;
-  status.holds_policy = current.has_value();
+  status.holds_policy = current != nullptr;
   status.policy_count = current ? current->policies.len() : 0;
   status.sync_token = current ? current->policy_token : "";
   if (current) {
@@ -830,10 +862,7 @@ Status Pep::GetStatus() const {
   auto shipped = impl_->records.Counts();
   status.records_shipped = shipped.first;
   status.records_dropped = shipped.second;
-  {
-    std::lock_guard<std::mutex> lock(impl_->permits_mu);
-    status.permit_cache_entries = impl_->permits.size();
-  }
+  status.permit_cache_entries = impl_->permits.Size();
   status.permit_cache_hits = impl_->counters.Get(impl_->counters.permit_cache_hits);
   uint64_t total = impl_->counters.Get(impl_->counters.decision_micros_total);
   status.mean_decision_micros = status.decisions == 0 ? 0 : total / status.decisions;

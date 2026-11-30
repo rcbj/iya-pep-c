@@ -24,4 +24,4 @@ The license is the MIT License in `LICENSE`. `find_package(iya_pep)` gives `iya:
 docker build --target test .
 ```
 
-The `test` stage runs `ctest` in Debian bookworm. GitHub Actions uses that command on `develop` and on a pull request.
+The `test` stage runs `ctest` in Debian bookworm, then the same suite built with ThreadSanitizer through `tests/tsan.sh`. TSan cannot start on a kernel with `vm.mmap_rnd_bits` = 32, and `setarch -R` is refused inside `docker build`, so a local build prints "TSan SKIPPED"; run the TSan half locally with `docker run --security-opt seccomp=unconfined` on the test image (`sh tests/tsan.sh /tmp/build-tsan`). GitHub Actions lowers the sysctl to 28 and builds with `--build-arg TSAN=required`, so CI never skips it. Concurrency tests are named `concurrency_*` (`tests/concurrency_tests.cpp`); a race is fixed, never added to `tests/tsan.supp`.
