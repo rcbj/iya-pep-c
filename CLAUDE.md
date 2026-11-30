@@ -13,7 +13,7 @@ The license is the MIT License in `LICENSE`. `find_package(iya_pep)` gives `iya:
 | Path | What it is |
 |---|---|
 | `include/iya/pep.hpp` | C++ classes. `Pep::Create`, `Start`, `Decide`. |
-| `include/iya_pep.h` | `iya_pep_create`, `start`, `stop`, `decide`, `destroy`, and the HTTP status. |
+| `include/iya_pep.h` | The C ABI: create, start, stop, decide and `decide_json`, the thumbprints, the key reload, the policy event and stream state, a pull, the status, and `iya_pep_string_free`. |
 | `src` | The only implementation. |
 | `src/test/resources` | The OASIS corpus and the AuthZEN table. Do not edit them. |
 | `tests` | `ctest`. One invocation per Rust test name. A stub PDP. No live iya-sts. |
