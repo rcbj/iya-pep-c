@@ -44,6 +44,9 @@ int iya_pep_create(const char *config_json, const char *default_pdp_url, const c
   } catch (const std::exception &thrown) {
     CopyError(error, error_len, thrown.what());
     return -1;
+  } catch (...) {
+    CopyError(error, error_len, "config: an unexpected failure");
+    return -1;
   }
 }
 
@@ -59,6 +62,9 @@ int iya_pep_start(iya_pep *pep, char *error, size_t error_len) {
   } catch (const std::exception &thrown) {
     CopyError(error, error_len, thrown.what());
     return -1;
+  } catch (...) {
+    CopyError(error, error_len, "start: an unexpected failure");
+    return -1;
   }
 }
 
@@ -66,7 +72,7 @@ int iya_pep_stop(iya_pep *pep) {
   if (!pep) return -1;
   try {
     pep->pep.Stop();
-  } catch (const std::exception &) {
+  } catch (...) {
     return -1;
   }
   return 0;
@@ -74,13 +80,24 @@ int iya_pep_stop(iya_pep *pep) {
 
 int iya_pep_decide(iya_pep *pep, const char *subject_id, const char *action, const char *resource_type,
                    const char *resource_id) {
-  if (!pep) return 0;
-  iya::pep::Subject subject = iya::pep::Subject::User(subject_id ? subject_id : "");
-  iya::pep::Access access =
-      iya::pep::Access::Of(action ? action : "", resource_type ? resource_type : "", resource_id ? resource_id : "");
-  return pep->pep.Decide(subject, access).HttpStatus();
+  // Every failure is a 403, a missing PEP and anything thrown included: no
+  // exception crosses into C.
+  if (!pep) return IYA_PEP_HTTP_DENY;
+  try {
+    iya::pep::Subject subject = iya::pep::Subject::User(subject_id ? subject_id : "");
+    iya::pep::Access access =
+        iya::pep::Access::Of(action ? action : "", resource_type ? resource_type : "", resource_id ? resource_id : "");
+    return pep->pep.Decide(subject, access).HttpStatus();
+  } catch (...) {
+    return IYA_PEP_HTTP_DENY;
+  }
 }
 
-void iya_pep_destroy(iya_pep *pep) { delete pep; }
+void iya_pep_destroy(iya_pep *pep) {
+  try {
+    delete pep;
+  } catch (...) {
+  }
+}
 
 }  // extern "C"

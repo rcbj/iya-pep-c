@@ -7,8 +7,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
-#include <regex>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
+
+#include <re2/re2.h>
 
 namespace iya::pep {
 namespace {
@@ -177,14 +183,39 @@ std::string JsTrim(const std::string &text) {
   return text.substr(a, b - a);
 }
 
-bool ReFull(const char *source, const std::string &text, std::smatch *caps = nullptr) {
-  try {
-    std::regex re(source, std::regex::ECMAScript);
-    if (caps) return std::regex_match(text, *caps, re);
-    return std::regex_match(text, re);
-  } catch (...) {
-    return false;
+// The submatches of a full match: [0] is the whole text, and a group that
+// took no part is empty.
+using Caps = std::vector<std::optional<std::string>>;
+
+// RE2, not std::regex: a value runs to kMaxValue characters, and std::regex
+// recurses once per repetition. Each fixed pattern is compiled once.
+bool ReFull(const char *source, const std::string &text, Caps *caps = nullptr) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::shared_ptr<const re2::RE2>> compiled;
+  std::shared_ptr<const re2::RE2> re;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto found = compiled.find(source);
+    if (found != compiled.end()) re = found->second;
+    else {
+      re2::RE2::Options options;
+      options.set_log_errors(false);
+      re = std::make_shared<const re2::RE2>(source, options);
+      compiled.emplace(source, re);
+    }
   }
+  if (!re->ok()) return false;
+  int groups = re->NumberOfCapturingGroups();
+  std::vector<re2::StringPiece> parts(static_cast<size_t>(groups) + 1);
+  if (!re->Match(text, 0, text.size(), re2::RE2::ANCHOR_BOTH, parts.data(), groups + 1)) return false;
+  if (caps) {
+    caps->clear();
+    for (const auto &part : parts) {
+      if (part.data() == nullptr) caps->emplace_back(std::nullopt);
+      else caps->emplace_back(std::string(part.data(), part.size()));
+    }
+  }
+  return true;
 }
 
 std::optional<uint64_t> ArrayIndex(const std::string &key) {
@@ -286,12 +317,12 @@ bool ValidDouble(const std::string &t) {
 }
 
 bool TemporalOk(const char *source, const std::string &text, bool dated, bool timed) {
-  std::smatch caps;
+  Caps caps;
   if (!ReFull(source, text, &caps)) return false;
   auto ival = [&](size_t i) -> std::optional<int64_t> {
-    if (i >= caps.size() || !caps[i].matched) return std::nullopt;
+    if (i >= caps.size() || !caps[i]) return std::nullopt;
     try {
-      return std::stoll(caps[i].str());
+      return std::stoll(*caps[i]);
     } catch (...) {
       return std::nullopt;
     }
@@ -308,10 +339,10 @@ bool TemporalOk(const char *source, const std::string &text, bool dated, bool ti
     auto hour = ival(next);
     auto minute = ival(next + 1);
     if (!hour || !minute) return false;
-    if (next + 2 >= caps.size() || !caps[next + 2].matched) return false;
+    if (next + 2 >= caps.size() || !caps[next + 2]) return false;
     double second = 0;
     try {
-      second = std::stod(caps[next + 2].str());
+      second = std::stod(*caps[next + 2]);
     } catch (...) {
       return false;
     }
@@ -321,13 +352,13 @@ bool TemporalOk(const char *source, const std::string &text, bool dated, bool ti
 }
 
 bool ValidYearMonth(const std::string &t) {
-  std::smatch caps;
+  Caps caps;
   if (!ReFull("^-?P(?:([0-9]+)Y)?(?:([0-9]+)M)?$", t, &caps)) return false;
   int n = 0;
   for (size_t i = 1; i <= 2 && i < caps.size(); i++) {
-    if (!caps[i].matched) continue;
+    if (!caps[i]) continue;
     try {
-      std::stoll(caps[i].str());
+      std::stoll(*caps[i]);
     } catch (...) {
       return false;
     }
@@ -337,18 +368,18 @@ bool ValidYearMonth(const std::string &t) {
 }
 
 bool ValidDayTime(const std::string &t) {
-  std::smatch caps;
+  Caps caps;
   const char *source = "^-?P(?:([0-9]+)D)?(?:T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+(?:\\.[0-9]+)?)S)?)?$";
   if (!ReFull(source, t, &caps)) return false;
   if (!t.empty() && t.back() == 'T') return false;
   bool any = false;
   for (size_t i = 1; i <= 4 && i < caps.size(); i++)
-    if (caps[i].matched) any = true;
+    if (caps[i]) any = true;
   if (!any) return false;
   for (size_t i = 1; i <= 3 && i < caps.size(); i++) {
-    if (!caps[i].matched) continue;
+    if (!caps[i]) continue;
     try {
-      std::stoll(caps[i].str());
+      std::stoll(*caps[i]);
     } catch (...) {
       return false;
     }

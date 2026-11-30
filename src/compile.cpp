@@ -302,7 +302,7 @@ Func Precompile(Func func, const Expr *first) {
     auto compiled = CompileXsd(first->literal.values[0].s);
     if (compiled) {
       func.pattern.kind = PatternKind::Ready;
-      func.pattern.ready = std::make_shared<std::string>(*compiled);
+      func.pattern.ready = std::move(compiled);
     } else {
       func.pattern.kind = PatternKind::Invalid;
     }

@@ -25,7 +25,8 @@ int iya_pep_create(const char *config_json, const char *default_pdp_url, const c
 int iya_pep_start(iya_pep *pep, char *error, size_t error_len);
 int iya_pep_stop(iya_pep *pep);
 
-/* The HTTP status of the decision. 0 when pep is NULL. */
+/* The HTTP status of the decision: 200 for a Permit, 403 for everything else,
+   a NULL pep and any failure included. */
 int iya_pep_decide(iya_pep *pep, const char *subject_id, const char *action, const char *resource_type,
                    const char *resource_id);
 

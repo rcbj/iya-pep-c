@@ -179,6 +179,9 @@ std::optional<std::string> JwkThumbprint(const J &jwk);
 std::optional<std::string> PemThumbprint(const std::string &pem);
 
 Decision Guarded(const std::function<Decision()> &decide, const std::function<void(const std::string &)> &note);
+// Runs one step of the PEP's own thread. Anything it throws, a std::exception
+// or not, is handed to note and the answer is false: never std::terminate.
+bool Contained(const std::function<void()> &step, const std::function<void(const std::string &)> &note);
 
 }  // namespace iya::pep
 

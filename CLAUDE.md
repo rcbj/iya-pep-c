@@ -4,7 +4,7 @@ The iya-sts remote Policy Enforcement Point, embedded in a C or C++ application.
 
 `local` mode (the default) evaluates the bound application's cached XACML policies in process. `central` mode asks iya-sts for every decision. Only a Permit is HTTP 200. A Deny, an Unavailable, a missing policy, an unreachable PDP, a bad answer, an engine fault, and an exception while deciding are HTTP 403.
 
-Cryptography is OpenSSL (`find_package(OpenSSL)`): EC P-256, RSA, SHA-256, and the TLS trust anchor. HTTP/1.1, JSON, and the XACML engine are in this repository. No Conan.
+Cryptography is OpenSSL (`find_package(OpenSSL)`): EC P-256, RSA, SHA-256, and the TLS trust anchor. HTTP/1.1, JSON, and the XACML engine are in this repository. XML Schema regexes run on RE2 (2023-03-01, the last release without Abseil), fetched by URL and SHA-256 at configure time and compiled into `iya_pep` with its symbols hidden: linear time, no backreferences or lookaround, as the Rust PEP's regex crate. Never `std::regex` on a request value: it backtracks and recurses per character. No Conan.
 
 The license is the MIT License in `LICENSE`. `find_package(iya_pep)` gives `iya::pep`. Static by default; shared with `BUILD_SHARED_LIBS`. `IYA_PEP_BUILD_TESTS` defaults on only at the top level.
 

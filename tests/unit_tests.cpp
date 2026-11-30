@@ -15,6 +15,11 @@
 #include "xml.hpp"
 
 #include <cstring>
+#include <stdexcept>
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -673,6 +678,74 @@ TEST(a_panic_while_deciding_is_unavailable_and_noted) {
   Decision ok = Guarded([] { return Decision::Deny("policy"); }, [&](const std::string &) { called = true; });
   CHECK(!called);
   CHECK(ok == Decision::Deny("policy"));
+}
+
+// Anything thrown, a std::exception or not, is an Unavailable and a 403: never
+// std::terminate.
+TEST(a_throw_that_is_not_an_exception_is_unavailable) {
+  std::string noted;
+  Decision decision = Guarded([]() -> Decision { throw 42; }, [&](const std::string &why) { noted = why; });
+  CHECK(decision.kind == DecisionKind::Unavailable);
+  CHECK(decision.HttpStatus() == 403);
+  CHECK(!noted.empty());
+  Decision quiet = Guarded([]() -> Decision { throw 42; }, [](const std::string &) { throw 7; });
+  CHECK(quiet.kind == DecisionKind::Unavailable);
+}
+
+// The PEP's own thread runs each pass through Contained: what it throws is
+// noted, never std::terminate.
+TEST(the_worker_contains_whatever_a_step_throws) {
+  std::string noted;
+  CHECK(!Contained([] { throw 42; }, [&](const std::string &why) { noted = why; }));
+  CHECK(!noted.empty());
+  CHECK(!Contained([] { throw std::runtime_error("write failed within 15"); },
+                   [&](const std::string &why) { noted = why; }));
+  CHECK(noted.find("write failed") != std::string::npos);
+  CHECK(!Contained([] { throw 1; }, [](const std::string &) { throw 2; }));
+  bool ran = false;
+  CHECK(Contained([&] { ran = true; }, [](const std::string &) { Fail("noted a success"); }));
+  CHECK(ran);
+}
+
+int FailingRandom(unsigned char *, int) { return 0; }
+
+// A jti that is not random is replayable: with no randomness there is no id.
+TEST(no_randomness_is_no_identifier) {
+  bool threw = false;
+  try {
+    RandomIdFrom(FailingRandom);
+  } catch (const PepError &) {
+    threw = true;
+  }
+  CHECK(threw);
+  std::string a = RandomId();
+  std::string b = RandomId();
+  CHECK(a.size() == 32 && b.size() == 32 && a != b);
+}
+
+// An encrypted key file is refused at once: OpenSSL is given a passphrase
+// callback that fails, so it never asks on a terminal.
+TEST(an_encrypted_key_is_refused_without_a_prompt) {
+  uint8_t secret[32];
+  std::memset(secret, 9, sizeof secret);
+  SigningKey plain = SigningKey::FromPem(EcPemFromSecret(secret, sizeof secret));
+  BIO *bio = BIO_new(BIO_s_mem());
+  CHECK(bio != nullptr);
+  static unsigned char pass[] = "secret";
+  CHECK(PEM_write_bio_PrivateKey(bio, plain.Raw(), EVP_aes_256_cbc(), pass, 6, nullptr, nullptr) == 1);
+  char *data = nullptr;
+  long len = BIO_get_mem_data(bio, &data);
+  std::string encrypted(data, static_cast<size_t>(len));
+  BIO_free(bio);
+  CHECK(encrypted.find("ENCRYPTED") != std::string::npos);
+  bool threw = false;
+  try {
+    SigningKey::FromPem(encrypted);
+  } catch (const PepError &error) {
+    threw = std::string(error.code) == "config";
+  }
+  CHECK(threw);
+  CHECK(!PemThumbprint(encrypted));
 }
 
 TEST(a_real_trust_anchor_is_taken_and_two_are_too) {

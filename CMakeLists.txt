@@ -25,6 +25,32 @@ include(CMakePackageConfigHelpers)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
+# RE2 matches an XML Schema regex in linear time and refuses backreferences and
+# lookaround, as the Rust PEP's regex crate does. std::regex backtracks and
+# recurses, so a long value against `(a|b)*` overflows the stack. The release is
+# pinned by hash, and 2023-03-01 is the last one that needs no Abseil. Its
+# sources are compiled into iya_pep, so a static or a shared iya_pep carries it
+# and the installed package names no dependency. Its symbols stay hidden.
+include(FetchContent)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(iya_pep_re2
+  URL https://github.com/google/re2/archive/refs/tags/2023-03-01.tar.gz
+  URL_HASH SHA256=7a9a4824958586980926a300b4717202485c4b4115ac031822e29aa4ef207e48
+  SOURCE_SUBDIR iya-pep-sources-only)
+FetchContent_MakeAvailable(iya_pep_re2)
+set(IYA_PEP_RE2_DIR ${iya_pep_re2_SOURCE_DIR})
+set(IYA_PEP_RE2_SOURCES
+  re2/bitmap256.cc re2/bitstate.cc re2/compile.cc re2/dfa.cc re2/filtered_re2.cc
+  re2/mimics_pcre.cc re2/nfa.cc re2/onepass.cc re2/parse.cc re2/perl_groups.cc
+  re2/prefilter.cc re2/prefilter_tree.cc re2/prog.cc re2/re2.cc re2/regexp.cc
+  re2/set.cc re2/simplify.cc re2/stringpiece.cc re2/tostring.cc
+  re2/unicode_casefold.cc re2/unicode_groups.cc util/rune.cc util/strutil.cc)
+list(TRANSFORM IYA_PEP_RE2_SOURCES PREPEND ${IYA_PEP_RE2_DIR}/)
+set_source_files_properties(${IYA_PEP_RE2_SOURCES} PROPERTIES
+  COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden;-w")
+
 add_library(iya_pep
   src/authzen.cpp
   src/b64.cpp
@@ -43,12 +69,13 @@ add_library(iya_pep
   src/records.cpp
   src/value.cpp
   src/xml.cpp
-  src/xsd_regex.cpp)
+  src/xsd_regex.cpp
+  ${IYA_PEP_RE2_SOURCES})
 add_library(iya::pep ALIAS iya_pep)
 target_include_directories(iya_pep
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${IYA_PEP_RE2_DIR})
 target_link_libraries(iya_pep PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_compile_features(iya_pep PUBLIC cxx_std_17)
 target_compile_options(iya_pep PRIVATE -Wno-deprecated-declarations)
@@ -119,6 +146,8 @@ if(IYA_PEP_BUILD_TESTS)
     calendar_round_trip_and_month_clamp
     js_numbers
     anchored_and_translated
+    a_pathological_pattern_and_a_long_value_finish
+    unicode_classes_and_refused_constructs
     identifiers_resolve_with_their_versions
     primitives_insist_on_one_value
     designators_cover_referenced_policies_conditions_variables_and_obligations
@@ -157,6 +186,10 @@ if(IYA_PEP_BUILD_TESTS)
     days_become_dates
     a_full_queue_drops_the_oldest
     a_panic_while_deciding_is_unavailable_and_noted
+    a_throw_that_is_not_an_exception_is_unavailable
+    the_worker_contains_whatever_a_step_throws
+    no_randomness_is_no_identifier
+    an_encrypted_key_is_refused_without_a_prompt
     a_real_trust_anchor_is_taken_and_two_are_too
     what_is_not_a_certificate_is_refused_before_anything_is_dialled)
   foreach(name ${IYA_UNIT_TESTS})

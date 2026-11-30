@@ -208,8 +208,11 @@ struct Pep::Impl {
     try {
       std::string payload = Stringify(IdentityBody());
       answer = credential.Call(Audience::Pep, "POST", url, "application/json", {}, &payload, "application/json");
-    } catch (const PepError &error) {
+    } catch (const std::exception &error) {
       Note("register", std::string("registration: ") + error.what());
+      return;
+    } catch (...) {
+      Note("register", "registration: an unexpected failure");
       return;
     }
     if (answer.status == 200 || answer.status == 201) {
@@ -263,10 +266,15 @@ struct Pep::Impl {
     try {
       std::string payload = Stringify(body);
       answer = credential.Call(Audience::Pep, "POST", url, "application/json", {}, &payload, "application/json");
-    } catch (const PepError &error) {
+    } catch (const std::exception &error) {
       counters.Inc(counters.heartbeat_failures);
       ServiceFailed();
       Note("heartbeat", std::string("the heartbeat: ") + error.what());
+      return false;
+    } catch (...) {
+      counters.Inc(counters.heartbeat_failures);
+      ServiceFailed();
+      Note("heartbeat", "the heartbeat: an unexpected failure");
       return false;
     }
     if (answer.status == 200) {
@@ -327,7 +335,7 @@ struct Pep::Impl {
     bool changed = false;
     try {
       changed = PullResult();
-    } catch (const PepError &) {
+    } catch (...) {
       counters.Inc(counters.pull_failures);
       throw;
     }
@@ -346,8 +354,10 @@ struct Pep::Impl {
     try {
       PullCounted();
       Note("pull", "");
-    } catch (const PepError &error) {
+    } catch (const std::exception &error) {
       Note("pull", std::string("the pull: ") + error.what());
+    } catch (...) {
+      Note("pull", "the pull: an unexpected failure");
     }
   }
 
@@ -356,8 +366,18 @@ struct Pep::Impl {
     try {
       records.Ship(credential, config.Base() + "/admin-api/pep-audit");
       Note("records", "");
-    } catch (const PepError &error) {
+    } catch (const std::exception &error) {
       Note("records", std::string("the decision records: ") + error.what());
+    } catch (...) {
+      Note("records", "the decision records: an unexpected failure");
+    }
+  }
+
+  // The worker thread's body. Whatever Run throws is noted and the loop starts
+  // again after a tick: an exception on this thread must never reach
+  // std::terminate and take the application down.
+  void RunContained() {
+    while (!Contained([this] { Run(); }, [this](const std::string &why) { Note("worker", why); })) {
     }
   }
 
@@ -391,8 +411,10 @@ struct Pep::Impl {
         try {
           credential.ReloadKey();
           Note("key", "");
-        } catch (const PepError &error) {
+        } catch (const std::exception &error) {
           Note("key", std::string("the assertion key: ") + error.what());
+        } catch (...) {
+          Note("key", "the assertion key: an unexpected failure");
         }
       }
       bool is_registered = false;
@@ -584,13 +606,43 @@ Decision Guarded(const std::function<Decision()> &decide, const std::function<vo
     std::string why = "the PEP failed while deciding: " + what;
     if (note) note(why);
     return Decision::Unavailable(why);
+  } catch (...) {
+    // Not a std::exception: still a failure, never std::terminate.
+    std::string why = "the PEP failed while deciding: a panic";
+    try {
+      if (note) note(why);
+    } catch (...) {
+    }
+    return Decision::Unavailable(why);
   }
+}
+
+bool Contained(const std::function<void()> &step, const std::function<void(const std::string &)> &note) {
+  std::string why;
+  try {
+    step();
+    return true;
+  } catch (const std::exception &thrown) {
+    why = std::string("the PEP's worker: ") + thrown.what();
+  } catch (...) {
+    why = "the PEP's worker: an unexpected failure";
+  }
+  try {
+    if (note) note(why);
+  } catch (...) {
+  }
+  return false;
 }
 
 Pep::Pep(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Pep::~Pep() {
-  if (impl_) Stop();
+  if (!impl_) return;
+  try {
+    Stop();
+  } catch (...) {
+    // A destructor that throws is std::terminate.
+  }
 }
 
 Pep::Pep(Pep &&) noexcept = default;
@@ -623,7 +675,7 @@ void Pep::Start() {
   impl_->Register();
   impl_->Pull();
   try {
-    impl_->worker = std::thread([impl = impl_] { impl->Run(); });
+    impl_->worker = std::thread([impl = impl_] { impl->RunContained(); });
   } catch (const std::exception &error) {
     throw PepError("config", std::string("the PEP's thread could not start: ") + error.what());
   }
