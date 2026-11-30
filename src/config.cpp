@@ -98,6 +98,7 @@ const char *kKnown[] = {"name",
                         "heartbeatIntervalMs",
                         "decisionRecords",
                         "permitCacheMs",
+                        "permitCacheMaxEntries",
                         "signals",
                         "supportedObligations",
                         "tlsCa",
@@ -155,6 +156,7 @@ PepConfig PepConfig::FromJson(const J &section, const std::string &default_pdp_u
   config.heartbeat_interval_ms = Number(section, "heartbeatIntervalMs", kDefaultHeartbeatIntervalMs);
   config.decision_records = Flag(section, "decisionRecords", true);
   config.permit_cache_ms = Number(section, "permitCacheMs", 0);
+  config.permit_cache_max_entries = Number(section, "permitCacheMaxEntries", kDefaultPermitCacheMaxEntries);
   config.signals = Flag(section, "signals", false);
   const J *obligations = Field(section, "supportedObligations");
   if (obligations && obligations->type != JType::Null) {
@@ -186,6 +188,9 @@ void PepConfig::Validate() const {
   CheckInterval("timeoutMs", timeout_ms, 100);
   if (permit_cache_ms > kMaxPermitCacheMs) {
     throw PepError("config", "pep.permitCacheMs must be at most " + std::to_string(kMaxPermitCacheMs));
+  }
+  if (permit_cache_max_entries < 1 || permit_cache_max_entries > kMaxPermitCacheMaxEntries) {
+    throw PepError("config", "pep.permitCacheMaxEntries must be 1 to " + std::to_string(kMaxPermitCacheMaxEntries));
   }
   if (permit_cache_ms > 0 && mode == Mode::Local) {
     throw PepError("config", "pep.permitCacheMs is for central mode; a local PEP decides in process");

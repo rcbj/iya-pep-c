@@ -6,6 +6,7 @@
 
 #include "iya/json.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -49,6 +50,9 @@ struct Script {
   std::deque<Scripted> evaluations;
   int evaluation_status = 200;
   J evaluation_body = J::obj();
+  // When set (and no scripted evaluation is queued), the evaluation's answer is
+  // computed from the request body: the concurrency tests answer per subject.
+  std::function<J(const J &body)> evaluation_by_body;
   int heartbeat_status = 200;
   bool heartbeat_current = true;
   std::vector<J> policies;
@@ -82,7 +86,7 @@ class Stub {
   int listen_fd_ = -1;
   int wake_fd_ = -1;
   std::thread thread_;
-  bool stop_ = false;
+  std::atomic<bool> stop_{false};
   mutable std::mutex seen_mu_;
   std::vector<Seen> seen_;
 };

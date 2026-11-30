@@ -11,6 +11,10 @@
 #include <cwchar>
 #include <cwctype>
 #include <locale.h>
+#include <wctype.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace iya::pep::engine {
 namespace {
@@ -95,17 +99,31 @@ std::string Trim(const std::string &in) {
   return out;
 }
 
+// A UTF-8 C locale of the library's own, made once (a function-local static is
+// initialised once, safely, by C++11) and passed to towlower_l. The host's
+// global locale is never read or changed: calling setlocale from a library
+// changes it for the whole application and races with every other thread.
+locale_t Utf8Ctype() {
+  static const locale_t made = [] {
+    locale_t made_here = newlocale(LC_CTYPE_MASK, "C.UTF-8", static_cast<locale_t>(0));
+    if (made_here == static_cast<locale_t>(0)) made_here = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", static_cast<locale_t>(0));
+    return made_here;
+  }();
+  return made;
+}
+
 std::string ToLower(const std::string &in) {
-  static bool ready = false;
-  if (!ready) {
-    setlocale(LC_CTYPE, "C.UTF-8");
-    ready = true;
-  }
+  locale_t ctype = Utf8Ctype();
   std::string out;
   for (size_t i = 0; i < in.size();) {
     uint32_t cp = DecodeUtf8(in, i);
-    wchar_t lower = towlower(static_cast<wchar_t>(cp));
-    AppendUtf8(out, static_cast<uint32_t>(lower));
+    uint32_t lower = cp;
+    if (ctype != static_cast<locale_t>(0)) {
+      lower = static_cast<uint32_t>(towlower_l(static_cast<wint_t>(cp), ctype));
+    } else if (cp >= 'A' && cp <= 'Z') {
+      lower = cp - 'A' + 'a';  // no UTF-8 locale on this system: ASCII only
+    }
+    AppendUtf8(out, lower);
   }
   return out;
 }
