@@ -116,6 +116,9 @@ struct Status {
   bool holds_policy = false;
   size_t policy_count = 0;
   std::string sync_token;
+  // local mode: the repository revision of the policy set held, empty until a
+  // service that numbers its policies has answered (an older one never does).
+  std::optional<uint64_t> policy_revision;
   uint64_t decisions = 0;
   uint64_t allowed = 0;
   uint64_t refused = 0;
@@ -139,6 +142,10 @@ struct Status {
   uint64_t pulls = 0;
   uint64_t pulls_changed = 0;
   uint64_t pull_failures = 0;
+  // Policy answers discarded as older than the set held (or naming the held
+  // revision under another sync token), and 503 answers to poll again.
+  uint64_t pulls_stale = 0;
+  uint64_t pulls_deferred = 0;
   uint64_t heartbeats = 0;
   uint64_t heartbeat_failures = 0;
   uint64_t registrations = 0;

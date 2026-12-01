@@ -131,6 +131,8 @@ struct Pep::Impl {
     uint64_t pulls = 0;
     uint64_t pulls_changed = 0;
     uint64_t pull_failures = 0;
+    uint64_t pulls_stale = 0;
+    uint64_t pulls_deferred = 0;
     uint64_t heartbeats = 0;
     uint64_t heartbeat_failures = 0;
     uint64_t registrations = 0;
@@ -157,6 +159,9 @@ struct Pep::Impl {
   std::optional<int64_t> last_heartbeat;
   std::optional<int64_t> next_heartbeat;
   std::optional<int64_t> last_event;
+  // Set by a pull the service answered 503 (it is still numbering a change):
+  // the worker pulls again at this time if it is sooner than the next poll.
+  std::optional<int64_t> retry_pull_at;
   std::mutex problems_mu;
   std::map<std::string, std::string> problems;
   std::mutex stream_mu;
@@ -175,6 +180,13 @@ struct Pep::Impl {
   // takes the pointer under held_mu and evaluates without the lock or a copy.
   std::mutex held_mu;
   std::shared_ptr<const Held> held;
+  // The repository revision of the set held (held_mu): the revision of the
+  // set last installed, raised by a 304's Policy-Revision, never lowered.
+  // Empty while nothing with a revision is held (an older service).
+  std::optional<uint64_t> held_revision;
+  // Whether a heartbeat has reported a revision (held_mu): once it has, a
+  // holder that no longer has one reports null, which clears it.
+  bool revision_reported = false;
   // One pull at a time (the worker's and PullNow's), so a slower pull that
   // started earlier can never install an older policy over a newer one.
   std::mutex pull_mu;
@@ -268,10 +280,25 @@ struct Pep::Impl {
   bool Heartbeat() {
     std::string url = config.Base() + "/xacml/pep/heartbeat";
     J body = IdentityBody();
-    if (std::shared_ptr<const Held> current = Current()) {
+    std::shared_ptr<const Held> current;
+    std::optional<uint64_t> revision;
+    bool reported = false;
+    {
+      std::lock_guard<std::mutex> lock(held_mu);
+      current = held;
+      revision = held_revision;
+      reported = revision_reported;
+      if (revision) revision_reported = true;
+    }
+    if (current) {
       body.set("syncToken", J::str(current->policy_token));
       body.set("policyCount", J::integer(static_cast<int64_t>(current->policies.len())));
     }
+    // The revision the PEP holds, so the service counts it current only while
+    // it holds the repository's revision as well as its sync token. Left out
+    // until one is held, so an older service sees the body it always saw.
+    if (revision) body.set("policyRevision", J::integer(static_cast<int64_t>(*revision)));
+    else if (reported) body.set("policyRevision", J::nul());
     body.set("decisions", J::integer(static_cast<int64_t>(counters.Get(counters.decisions))));
     body.set("allowed", J::integer(static_cast<int64_t>(counters.Get(counters.allowed))));
     body.set("refused", J::integer(static_cast<int64_t>(counters.Get(counters.refused) + counters.Get(counters.unavailable))));
@@ -317,17 +344,70 @@ struct Pep::Impl {
     return false;
   }
 
+  // A 503: pull again after Retry-After, or at the next poll if that is
+  // sooner, and never sooner than the worker's tick.
+  void Defer(const std::optional<uint64_t> &retry_after_ms) {
+    counters.Inc(counters.pulls_deferred);
+    if (!retry_after_ms) return;
+    int64_t delay = static_cast<int64_t>(*retry_after_ms) * 1000000LL;
+    int64_t period = PollPeriod();
+    if (delay > period) delay = period;
+    if (delay < kTickNs) delay = kTickNs;
+    std::lock_guard<std::mutex> lock(timing_mu);
+    int64_t at = Mono() + delay;
+    if (!retry_pull_at || at < *retry_pull_at) retry_pull_at = at;
+  }
+
+  // Installs what a local pull brought. The revision is compared and the set
+  // installed under held_mu in one step, so no two pulls, in any order, can
+  // leave an older set held: a set strictly older than the held revision is
+  // discarded here whatever the pull saw. One at the held revision installs.
+  bool Install(iya::pep::Pull &fresh) {
+    std::shared_ptr<const Held> next;
+    if (fresh.held) next = std::make_shared<const Held>(std::move(*fresh.held));
+    RevisionVerdict verdict = fresh.verdict;
+    {
+      std::lock_guard<std::mutex> lock(held_mu);
+      if (fresh.policies_fresh && verdict == RevisionVerdict::Install) {
+        verdict = JudgeRevision(fresh.revision, held_revision);
+      }
+      if (verdict == RevisionVerdict::Install) {
+        bool new_set = fresh.policies_fresh && next;
+        if (next) held = std::move(next);
+        if (new_set) {
+          // A new set: its revision, or none from a service that numbers
+          // nothing (the heartbeat then clears the one it reported).
+          held_revision = fresh.revision;
+        } else if (fresh.revision && held && (!held_revision || *fresh.revision > *held_revision)) {
+          // A 304: the set held is the repository's at this revision.
+          held_revision = fresh.revision;
+        }
+      }
+    }
+    if (verdict != RevisionVerdict::Install) {
+      // Not an error: an answer from a node a moment behind.
+      counters.Inc(counters.pulls_stale);
+      return false;
+    }
+    return fresh.changed;
+  }
+
   bool PullResult() {
     std::lock_guard<std::mutex> one_pull(pull_mu);
     if (config.mode == Mode::Local) {
-      std::shared_ptr<const Held> current = Current();
-      iya::pep::Pull fresh = PullPolicies(credential, config.Base(), config.name, current.get());
-      if (fresh.held) {
-        std::shared_ptr<const Held> next = std::make_shared<const Held>(std::move(*fresh.held));
+      std::shared_ptr<const Held> current;
+      std::optional<uint64_t> revision;
+      {
         std::lock_guard<std::mutex> lock(held_mu);
-        held = std::move(next);
+        current = held;
+        revision = held_revision;
       }
-      return fresh.changed;
+      iya::pep::Pull fresh = PullPolicies(credential, config.Base(), config.name, current.get(), revision);
+      if (fresh.deferred) {
+        Defer(fresh.retry_after_ms);
+        return false;
+      }
+      return Install(fresh);
     }
     std::string token;
     {
@@ -449,6 +529,13 @@ struct Pep::Impl {
       }
       int64_t period = PollPeriod();
       if (next_policy > now + period) next_policy = now + period;
+      {
+        std::lock_guard<std::mutex> lock(timing_mu);
+        if (retry_pull_at) {
+          if (*retry_pull_at < next_policy) next_policy = *retry_pull_at;
+          retry_pull_at.reset();
+        }
+      }
       bool pull_due = pull_asked || now >= next_policy;
       if (now >= next_beat) {
         next_beat = now + static_cast<int64_t>(config.heartbeat_interval_ms) * 1000000LL;
@@ -694,6 +781,7 @@ void Pep::Start() {
     {
       std::lock_guard<std::mutex> timing(impl_->timing_mu);
       impl_->started = Mono();
+      impl_->retry_pull_at.reset();
     }
     impl_->Register();
     impl_->Pull();
@@ -794,8 +882,15 @@ Status Pep::GetStatus() const {
     std::lock_guard<std::mutex> lock(impl_->worker_mu);
     running = impl_->worker.joinable();
   }
-  std::shared_ptr<const Held> current = impl_->Current();
+  std::shared_ptr<const Held> current;
+  std::optional<uint64_t> revision;
+  {
+    std::lock_guard<std::mutex> lock(impl_->held_mu);
+    current = impl_->held;
+    revision = impl_->held_revision;
+  }
   Status status;
+  status.policy_revision = revision;
   status.name = impl_->config.name;
   status.mode = impl_->config.mode;
   status.application = impl_->config.application;
@@ -854,6 +949,8 @@ Status Pep::GetStatus() const {
   status.pulls = impl_->counters.Get(impl_->counters.pulls);
   status.pulls_changed = impl_->counters.Get(impl_->counters.pulls_changed);
   status.pull_failures = impl_->counters.Get(impl_->counters.pull_failures);
+  status.pulls_stale = impl_->counters.Get(impl_->counters.pulls_stale);
+  status.pulls_deferred = impl_->counters.Get(impl_->counters.pulls_deferred);
   status.heartbeats = impl_->counters.Get(impl_->counters.heartbeats);
   status.heartbeat_failures = impl_->counters.Get(impl_->counters.heartbeat_failures);
   status.registrations = impl_->counters.Get(impl_->counters.registrations);

@@ -295,8 +295,16 @@ static int c_api_keys_events_pull_and_status(void) {
   CHECK(has(status, "\"sinceLastPull\":") && has(status, "\"running\":false"));
   CHECK(has(status, "\"keyThumbprint\":\"") && has(status, thumb));
   CHECK(!has(status, "untilNextPull"));
+  CHECK(!has(status, "policyRevision") && has(status, "\"pullsStale\":0"));
   iya_pep_string_free(status);
   iya_pep_string_free(thumb);
+
+  /* The revision a 304 reports is the one held. */
+  CHECK(iya_pep_test_stub_revision(stub, 7) == 0);
+  if (iya_pep_pull_now(pep, error, sizeof error) != 0) return fail(__LINE__, error);
+  status = iya_pep_status_json(pep);
+  CHECK(has(status, "\"policyRevision\":7") && has(status, "\"pullsDeferred\":0"));
+  iya_pep_string_free(status);
 
   /* A pull the service refuses is -1 with the reason, and what is held stays. */
   iya_pep_test_stub_free(stub);

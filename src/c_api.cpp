@@ -144,6 +144,7 @@ std::string StatusJson(const iya::pep::Status &status) {
   out.set("holdsPolicy", J::boolean(status.holds_policy));
   out.set("policyCount", Count(status.policy_count));
   out.set("syncToken", J::str(status.sync_token));
+  if (status.policy_revision) out.set("policyRevision", Count(*status.policy_revision));
   out.set("decisions", Count(status.decisions));
   out.set("allowed", Count(status.allowed));
   out.set("refused", Count(status.refused));
@@ -167,6 +168,8 @@ std::string StatusJson(const iya::pep::Status &status) {
   out.set("pulls", Count(status.pulls));
   out.set("pullsChanged", Count(status.pulls_changed));
   out.set("pullFailures", Count(status.pull_failures));
+  out.set("pullsStale", Count(status.pulls_stale));
+  out.set("pullsDeferred", Count(status.pulls_deferred));
   out.set("heartbeats", Count(status.heartbeats));
   out.set("heartbeatFailures", Count(status.heartbeat_failures));
   out.set("registrations", Count(status.registrations));

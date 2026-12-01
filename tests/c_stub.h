@@ -23,6 +23,8 @@ int iya_pep_test_stub_evaluation(iya_pep_test_stub *stub, int status, const char
 /* A root policy the pull serves (local mode), and a catalogue row. */
 int iya_pep_test_stub_policy(iya_pep_test_stub *stub, const char *policy_id, const char *document);
 int iya_pep_test_stub_catalogue_row(iya_pep_test_stub *stub, const char *row_json);
+/* The repository revision the pull reports (body and Policy-Revision). */
+int iya_pep_test_stub_revision(iya_pep_test_stub *stub, long long revision);
 /* How many requests ended with suffix, and the body of the last one ("" when
    none; a new string the caller frees with free). */
 size_t iya_pep_test_stub_count(const iya_pep_test_stub *stub, const char *suffix);

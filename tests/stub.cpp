@@ -175,15 +175,26 @@ Reply Answer(const Seen &seen, Script &script, uint32_t &tokens, bool &nonce_ask
     return JsonReply(script.heartbeat_status, body);
   }
   if (seen.method == "GET" && path == "/xacml/pep/policies") {
+    if (!script.policy_answers.empty()) {
+      Scripted one = std::move(script.policy_answers.front());
+      script.policy_answers.pop_front();
+      Reply reply;
+      reply.status = one.status;
+      if (one.status != 304) reply = JsonReply(one.status, one.body);
+      for (const auto &header : one.headers) reply.headers.push_back(header);
+      return reply;
+    }
     std::string etag = "\"" + script.policy_token + "\"";
     if (seen.Header("If-None-Match") == etag) {
       Reply reply;
       reply.status = 304;
       reply.headers.emplace_back("ETag", etag);
+      if (script.policy_revision) reply.headers.emplace_back("Policy-Revision", std::to_string(*script.policy_revision));
       return reply;
     }
     J body = J::obj();
     body.set("syncToken", J::str(script.policy_token));
+    if (script.policy_revision) body.set("revision", J::integer(*script.policy_revision));
     body.set("root", J::str("root"));
     J policies = J::arr();
     for (const J &row : script.policies) policies.a.push_back(row);
@@ -192,6 +203,7 @@ Reply Answer(const Seen &seen, Script &script, uint32_t &tokens, bool &nonce_ask
     body.set("note", J::str(""));
     Reply reply = JsonReply(200, body);
     reply.headers.emplace_back("ETag", etag);
+    if (script.policy_revision) reply.headers.emplace_back("Policy-Revision", std::to_string(*script.policy_revision));
     return reply;
   }
   if (seen.method == "GET" && path == "/xacml/pep/authzen-catalogue") {
