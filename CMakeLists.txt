@@ -235,7 +235,11 @@ if(IYA_PEP_BUILD_TESTS)
     a_revision_that_is_not_a_non_negative_integer_is_refused
     the_heartbeat_reports_the_policy_revision_held
     a_service_without_revisions_works_by_its_sync_token_alone
-    a_503_with_retry_after_keeps_the_held_set_and_pulls_again_soon)
+    a_503_with_retry_after_keeps_the_held_set_and_pulls_again_soon
+    a_restored_lower_revision_is_adopted_after_three_agreeing_answers
+    a_single_stale_answer_between_newer_ones_is_still_refused
+    a_304_with_a_lower_revision_lowers_it_only_after_three_agreeing_answers
+    a_document_kept_from_before_gives_way_after_three_agreeing_answers)
   foreach(name ${IYA_LIVE_TESTS})
     iya_pep_test(pep_tests ${name} 180)
   endforeach()

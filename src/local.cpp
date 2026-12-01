@@ -129,8 +129,10 @@ std::string IdentityOf(const HeldRow &row) { return row.name.empty() ? "id:" + r
 // Keeps the highest revision of each document: a row older than the copy held
 // of the same document is replaced by that copy, so no document goes back
 // even inside a newer set. A row without a revision is taken as it is.
-void KeepNewestDocuments(std::vector<HeldRow> &rows, const Held *held) {
-  if (!held) return;
+// Returns whether any row was replaced by the copy held.
+bool KeepNewestDocuments(std::vector<HeldRow> &rows, const Held *held) {
+  bool kept = false;
+  if (!held) return kept;
   for (HeldRow &row : rows) {
     if (!row.revision) continue;
     for (const HeldRow &mine : held->rows) {
@@ -140,10 +142,12 @@ void KeepNewestDocuments(std::vector<HeldRow> &rows, const Held *held) {
         row.document = mine.document;
         row.document.is_root = is_root;
         row.revision = mine.revision;
+        kept = true;
       }
       break;
     }
   }
+  return kept;
 }
 
 void Walk(const engine::XmlNode &node, const std::string &name, std::vector<const engine::XmlNode *> &out) {
@@ -338,6 +342,8 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
   HttpResult policies_answer =
       credential.Call(Audience::Pep, "GET", policies_url, "application/json", Etag(held ? held->policy_token : ""), nullptr, "");
   Pull pull;
+  // No token asked with: a full pull, which is authoritative.
+  pull.full = !held || held->policy_token.empty();
   bool keep_policies = false;
   std::vector<HeldRow> policy_rows;
   std::string policy_token;
@@ -350,6 +356,7 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
   }
   if (policies_answer.status == 304 && held) {
     keep_policies = true;
+    pull.token = held->policy_token;
     pull.revision = RevisionHeader(policies_answer.header("Policy-Revision"));
   } else if (policies_answer.status == 200) {
     J json = ParseBody(policies_answer.body);
@@ -360,12 +367,14 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
     std::optional<uint64_t> body = RevisionOf(json, "revision", "the policy set's revision");
     pull.revision = body ? body : header;
     pull.policies_fresh = true;
-    pull.verdict = JudgeRevision(pull.revision, held_revision);
+    pull.token = policy_token;
+    // A full pull is installed whatever its revision.
+    pull.verdict = pull.full ? RevisionVerdict::Install : JudgeRevision(pull.revision, held_revision);
     // An older answer (another node a moment behind) is discarded before
     // anything is compiled, the catalogue included: it is as old.
     if (pull.verdict != RevisionVerdict::Install) return pull;
     policy_rows = RowsOf(json);
-    KeepNewestDocuments(policy_rows, held);
+    if (!pull.full) pull.kept_older_documents = KeepNewestDocuments(policy_rows, held);
   } else {
     throw RefusalOf("the policy pull", policies_answer);
   }
@@ -402,10 +411,12 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
     next.policies = std::move(compiled);
     next.policy_token = policy_token;
     next.rows = std::move(policy_rows);
+    next.kept_older_documents = pull.kept_older_documents;
   } else {
     next.policies = held->policies;
     next.policy_token = held->policy_token;
     next.rows = held->rows;
+    next.kept_older_documents = held->kept_older_documents;
   }
   if (!keep_catalogue) {
     next.catalogue = std::move(catalogue);

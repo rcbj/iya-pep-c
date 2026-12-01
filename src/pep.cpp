@@ -16,6 +16,7 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -187,6 +188,13 @@ struct Pep::Impl {
   // Whether a heartbeat has reported a revision (held_mu): once it has, a
   // holder that no longer has one reports null, which clears it.
   bool revision_reported = false;
+  // The answers in a row (held_mu) that said the same lower revision under
+  // the same token: a set older than the one held, a set whose document is
+  // older than the copy held, or a 304 that confirms such a set or names a
+  // lower Policy-Revision. kRegressionAgreements of them are believed.
+  std::optional<uint64_t> streak_revision;
+  std::string streak_token;
+  int streak_count = 0;
   // One pull at a time (the worker's and PullNow's), so a slower pull that
   // started earlier can never install an older policy over a newer one.
   std::mutex pull_mu;
@@ -358,18 +366,64 @@ struct Pep::Impl {
     if (!retry_pull_at || at < *retry_pull_at) retry_pull_at = at;
   }
 
+  // Says a revision regression at warn, once per state change. The package
+  // has no logger, and this is rare (a restore, a memory store restarted),
+  // so it goes to stderr.
+  static void Warn(const std::string &name, const std::string &what) {
+    std::fprintf(stderr, "iya-pep warn: %s: %s\n", name.c_str(), what.c_str());
+  }
+
+  static std::string RevisionText(const std::optional<uint64_t> &revision) {
+    return revision ? std::to_string(*revision) : std::string("none");
+  }
+
   // Installs what a local pull brought. The revision is compared and the set
   // installed under held_mu in one step, so no two pulls, in any order, can
   // leave an older set held: a set strictly older than the held revision is
   // discarded here whatever the pull saw. One at the held revision installs.
-  bool Install(iya::pep::Pull &fresh) {
+  // A full pull is installed whatever its revision.
+  //
+  // The answers that say the service went back are counted in the same step;
+  // `adopt` is set by the kRegressionAgreements-th that agrees, and the
+  // caller then makes a full pull, which the service's set wins.
+  bool Install(iya::pep::Pull &fresh, bool &adopt) {
     std::shared_ptr<const Held> next;
     if (fresh.held) next = std::make_shared<const Held>(std::move(*fresh.held));
     RevisionVerdict verdict = fresh.verdict;
+    bool started = false;
+    std::optional<uint64_t> was;
     {
       std::lock_guard<std::mutex> lock(held_mu);
-      if (fresh.policies_fresh && verdict == RevisionVerdict::Install) {
+      was = held_revision;
+      if (fresh.full) {
+        verdict = RevisionVerdict::Install;
+      } else if (fresh.policies_fresh && verdict == RevisionVerdict::Install) {
         verdict = JudgeRevision(fresh.revision, held_revision);
+      }
+      bool regressed = false;
+      if (!fresh.full) {
+        if (fresh.policies_fresh) {
+          regressed = verdict == RevisionVerdict::Older || fresh.kept_older_documents;
+        } else if (held) {
+          regressed = (fresh.revision && held_revision && *fresh.revision < *held_revision) ||
+                      (held->kept_older_documents && held->policy_token == fresh.token);
+        }
+      }
+      if (regressed) {
+        if (streak_count > 0 && streak_token == fresh.token && streak_revision == fresh.revision) {
+          streak_count++;
+        } else {
+          streak_revision = fresh.revision;
+          streak_token = fresh.token;
+          streak_count = 1;
+          started = true;
+        }
+        if (streak_count >= kRegressionAgreements) {
+          adopt = true;
+          streak_count = 0;
+        }
+      } else {
+        streak_count = 0;
       }
       if (verdict == RevisionVerdict::Install) {
         bool new_set = fresh.policies_fresh && next;
@@ -383,6 +437,11 @@ struct Pep::Impl {
           held_revision = fresh.revision;
         }
       }
+    }
+    if (started) {
+      Warn(config.name, "refusing an older policy revision " + RevisionText(fresh.revision) + " (token " +
+                            fresh.token + ") while holding " + RevisionText(was) + "; it is adopted if " +
+                            std::to_string(kRegressionAgreements) + " answers in a row agree");
     }
     if (verdict != RevisionVerdict::Install) {
       // Not an error: an answer from a node a moment behind.
@@ -407,7 +466,26 @@ struct Pep::Impl {
         Defer(fresh.retry_after_ms);
         return false;
       }
-      return Install(fresh);
+      bool adopt = false;
+      bool changed = Install(fresh, adopt);
+      if (!adopt) return changed;
+      // kRegressionAgreements answers agreed that the service went back (a
+      // restore, a memory store restarted): its set wins whole. A full pull
+      // asks with no token and is installed as the service sends it, still
+      // under pull_mu, so no other pull runs between.
+      iya::pep::Pull full = PullPolicies(credential, config.Base(), config.name, nullptr, std::nullopt);
+      if (full.deferred) {
+        Defer(full.retry_after_ms);
+        return changed;
+      }
+      bool again = false;
+      changed = Install(full, again) || changed;
+      Warn(config.name, "the service's policy revision went down (a restore from backup, or a memory store "
+                        "restarted): adopted revision " +
+                            RevisionText(full.revision) + " under token " + full.token + " after " +
+                            std::to_string(kRegressionAgreements) + " agreeing answers, replacing revision " +
+                            RevisionText(revision));
+      return changed;
     }
     std::string token;
     {

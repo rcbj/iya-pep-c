@@ -7,6 +7,7 @@
 #include "b64.hpp"
 #include "iya/pep.hpp"
 #include "key.hpp"
+#include "local.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -1066,6 +1067,132 @@ TEST(a_503_with_retry_after_keeps_the_held_set_and_pulls_again_soon) {
   CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
   CHECK(pep.GetStatus().pull_failures == 0);
   pep.Stop();
+}
+
+// The service's revision goes down legitimately when its database is
+// restored from a backup or a memory store restarts. Before the fix the PEP
+// refused the restored set for ever; now kRegressionAgreements answers in a
+// row that agree on the lower revision and token are believed, and the
+// service's set is pulled whole (with no token) and installed.
+
+TEST(a_restored_lower_revision_is_adopted_after_three_agreeing_answers) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p7", 7, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-restore"));
+  pep.PullNow();
+  ArmRevision(stub, "q2", 2, false);  // restored: read denied, at 2
+  for (int i = 1; i < kRegressionAgreements; i++) {
+    pep.PullNow();
+    Status status = pep.GetStatus();
+    CHECK(status.sync_token == "p7");
+    CHECK(status.policy_revision == std::optional<uint64_t>(7));
+    CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  }
+  pep.PullNow();
+  Status status = pep.GetStatus();
+  CHECK(status.sync_token == "q2");
+  CHECK(status.policy_revision == std::optional<uint64_t>(2));
+  CHECK(status.last_error.empty());
+  CHECK(status.pull_failures == 0);
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // The set was taken by a full pull: asked with no token.
+  CHECK(stub.SeenEnding("/xacml/pep/policies").back().Header("If-None-Match").empty());
+  // The document revisions were replaced, not kept as a floor: the next
+  // change sends the policy at 3, below the 7 held before the restore.
+  ArmRevision(stub, "q3", 3, true);
+  pep.PullNow();
+  status = pep.GetStatus();
+  CHECK(status.sync_token == "q3");
+  CHECK(status.policy_revision == std::optional<uint64_t>(3));
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+TEST(a_single_stale_answer_between_newer_ones_is_still_refused) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p5", 5, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-stale"));
+  pep.PullNow();
+  for (int64_t n = 6; n < 6 + 3 * kRegressionAgreements; n++) {
+    {
+      std::lock_guard<std::mutex> lock(stub.script_mu);
+      stub.script.policy_answers.push_back(PolicyAnswer("p4", J::integer(4), {Revised(OrdersPolicy(false), 4)}));
+      stub.script.policy_answers.push_back(
+          PolicyAnswer("p" + std::to_string(n), J::integer(n), {Revised(OrdersPolicy(true), n)}));
+    }
+    pep.PullNow();
+    CHECK(pep.GetStatus().sync_token == "p" + std::to_string(n - 1));
+    pep.PullNow();
+    Status status = pep.GetStatus();
+    CHECK(status.sync_token == "p" + std::to_string(n));
+    CHECK(status.policy_revision == std::optional<uint64_t>(static_cast<uint64_t>(n)));
+  }
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // Lower answers that do not agree (another revision or another token)
+  // restart the count, and are never adopted.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    for (int i = 0; i < 3 * kRegressionAgreements; i++) {
+      int64_t revision = 3 + i % 2;
+      stub.script.policy_answers.push_back(PolicyAnswer("x" + std::to_string(i), J::integer(revision),
+                                                        {Revised(OrdersPolicy(false), revision)}));
+    }
+  }
+  for (int i = 0; i < 3 * kRegressionAgreements; i++) pep.PullNow();
+  CHECK(pep.GetStatus().sync_token == "p" + std::to_string(5 + 3 * kRegressionAgreements));
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+TEST(a_304_with_a_lower_revision_lowers_it_only_after_three_agreeing_answers) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p1", 5, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-304-lower"));
+  pep.PullNow();
+  // The same content, numbered from 2 after a memory store restarted: the
+  // token is unchanged, so the service answers 304.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_revision = 2;
+  }
+  for (int i = 1; i < kRegressionAgreements; i++) {
+    pep.PullNow();
+    CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(5));
+  }
+  pep.PullNow();
+  Status status = pep.GetStatus();
+  CHECK(status.policy_revision == std::optional<uint64_t>(2));
+  CHECK(status.sync_token == "p1");
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+// The C PEP keeps the held copy of a document the service sends at an older
+// revision. Once kRegressionAgreements answers say the service has that
+// older copy (the 200 that brought it, then 304s for its token), the
+// service's set wins whole.
+TEST(a_document_kept_from_before_gives_way_after_three_agreeing_answers) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p10", 10, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-doc-restore"));
+  pep.PullNow();
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policies = {Revised(OrdersPolicy(false), 3)};
+    stub.script.policy_token = "p11";
+    stub.script.policy_revision = 11;
+  }
+  for (int i = 1; i < kRegressionAgreements; i++) {
+    pep.PullNow();
+    CHECK(pep.GetStatus().sync_token == "p11");
+    CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  }
+  pep.PullNow();
+  Status status = pep.GetStatus();
+  CHECK(status.sync_token == "p11");
+  CHECK(status.policy_revision == std::optional<uint64_t>(11));
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
 }
 
 }  // namespace
