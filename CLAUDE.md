@@ -20,7 +20,7 @@ The license is the MIT License in `LICENSE`. `find_package(iya_pep)` gives `iya:
 
 ## Policy revisions
 
-`local` mode follows iya-sts's policy revisions (`revision` in the pull, `Policy-Revision` on the 200 and the 304, `policyRevision` on the heartbeat). `src/local.cpp` parses them and `JudgeRevision` is the one rule (only a strictly lower revision is refused; an equal one installs and adopts the token); `Pep::Impl::Install` (`src/pep.cpp`) applies it again under `held_mu` as it installs, so the compare and the install are one step. Never install outside `Install`. A 503 from the pull is a deferral (`retry_pull_at`), not a failure. A service without revisions is followed by its sync token alone. The README's *Policy revisions* section is the contract.
+`local` mode follows iya-sts's policy revisions (`revision` in the pull, `Policy-Revision` on the 200 and the 304, `policyRevision` on the heartbeat). `src/local.cpp` parses them and `JudgeRevision` is the one rule (only a strictly lower revision is refused; an equal one installs and adopts the token); `Pep::Impl::Install` (`src/pep.cpp`) applies it again under `held_mu` as it installs, so the compare and the install are one step. Never install outside `Install`. `Install` also counts the answers that say the service went back (a restore, a memory store restarted); the `kRegressionAgreements`-th (3, `src/local.hpp`) makes `PullResult` pull again with no token, and a full pull is installed whatever its revision. A 503 from the pull is a deferral (`retry_pull_at`), not a failure. A service without revisions is followed by its sync token alone. The README's *Policy revisions* section is the contract.
 
 ## Tests
 

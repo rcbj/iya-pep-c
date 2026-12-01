@@ -35,7 +35,27 @@ struct Held {
   std::string catalogue_token;
   std::vector<engine::Designator> subject_designators;
   std::vector<HeldRow> rows;
+  // Whether a row of this set is the copy held from before rather than the
+  // service's, because the service sent that document at an older revision
+  // (KeepNewestDocuments). Each 304 for this set then says the service still
+  // has the older one, and counts toward kRegressionAgreements.
+  bool kept_older_documents = false;
 };
+
+// How many answers in a row must say the same LOWER revision under the same
+// token before the PEP believes the service's revision really went down. It
+// goes down legitimately when the service's database is restored from a
+// backup (the counter rolls back with the policies) or a memory store
+// restarts (numbering starts again near 1); refusing it for ever would
+// enforce the pre-restore policies, and report "not current", until the
+// process restarted. Two pulls answered by two nodes a moment apart yield at
+// most one stale answer before a newer one resets the count, so three that
+// agree are the service, not a race. Pulls are serialised (pull_mu), so each
+// of the three was asked after the one before was answered. Once they agree
+// the service's set wins whole: it is pulled again with no token (a full
+// pull) and installed as sent, its document revisions replacing the copies
+// held.
+inline constexpr int kRegressionAgreements = 3;
 
 // What a pulled set's revision says against the one held.
 enum class RevisionVerdict {
@@ -56,6 +76,16 @@ RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std
 
 struct Pull {
   bool changed = false;
+  // A full pull: asked with no held token (the first pull, or the one made
+  // after kRegressionAgreements answers agreed). Authoritative: installed
+  // whatever its revision, its revision and rows replacing those held.
+  bool full = false;
+  // The sync token the policy answer is about: a 200's, or on a 304 the
+  // token held, which it confirmed.
+  std::string token;
+  // A 200 one of whose documents is older than the copy held, which was
+  // kept in its place.
+  bool kept_older_documents = false;
   std::optional<Held> held;
   // A 200 with a policy set (not a 304 that kept it).
   bool policies_fresh = false;
