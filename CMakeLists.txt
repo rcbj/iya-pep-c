@@ -228,7 +228,14 @@ if(IYA_PEP_BUILD_TESTS)
     the_heartbeat_reports_what_is_held_and_the_stream
     the_status_reports_times_counters_and_what_is_held
     the_caller_fact_is_the_dn_the_registration_named
-    a_stream_that_is_down_or_not_yet_reported_means_polling)
+    a_stream_that_is_down_or_not_yet_reported_means_polling
+    an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept
+    a_304_raises_the_held_revision_and_a_lower_one_does_not_lower_it
+    each_document_keeps_its_highest_revision
+    a_revision_that_is_not_a_non_negative_integer_is_refused
+    the_heartbeat_reports_the_policy_revision_held
+    a_service_without_revisions_works_by_its_sync_token_alone
+    a_503_with_retry_after_keeps_the_held_set_and_pulls_again_soon)
   foreach(name ${IYA_LIVE_TESTS})
     iya_pep_test(pep_tests ${name} 180)
   endforeach()
@@ -245,6 +252,7 @@ if(IYA_PEP_BUILD_TESTS)
     concurrency_parallel_central_decides_get_their_own_subjects_answer
     concurrency_parallel_local_decides_get_their_own_subjects_answer
     concurrency_concurrent_pulls_never_install_an_older_policy
+    concurrency_parallel_pulls_of_revisions_n_and_n_minus_1_end_on_n
     concurrency_lowercasing_leaves_the_host_locale_alone
     concurrency_start_does_not_hold_its_lock_across_the_network
     concurrency_start_and_stop_from_many_threads)

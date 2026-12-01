@@ -398,6 +398,87 @@ TEST(concurrency_concurrent_pulls_never_install_an_older_policy) {
   CHECK(backwards == 0);
 }
 
+// Two pulls released together, a poll and an SSF-triggered refresh, are
+// answered by two nodes of the service a moment apart: one with revision N,
+// one with N-1. Whichever answer comes back second, the PEP ends holding N.
+// The stub serves its scripted answers in the order the pulls reach it, and
+// the rounds alternate which is queued first, so every other round the older
+// answer arrives after the newer one.
+TEST(concurrency_parallel_pulls_of_revisions_n_and_n_minus_1_end_on_n) {
+  Stub stub;
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policies = {ReadPolicy()};
+    stub.script.policy_token = "r1";
+    stub.script.policy_revision = 1;
+  }
+  Pep pep = Pep::Create(Local(stub, "pull-revisions"));
+  pep.PullNow();
+  auto answer = [](int64_t revision) {
+    Scripted one;
+    one.status = 200;
+    one.body = J::obj();
+    one.body.set("syncToken", J::str("r" + std::to_string(revision)));
+    one.body.set("revision", J::integer(revision));
+    one.body.set("root", J::str("orders"));
+    J row = ReadPolicy();
+    row.set("revision", J::integer(revision));
+    J policies = J::arr();
+    policies.a.push_back(std::move(row));
+    one.body.set("policies", std::move(policies));
+    one.body.set("withheld", J::arr());
+    one.body.set("note", J::str(""));
+    one.headers.emplace_back("Policy-Revision", std::to_string(revision));
+    return one;
+  };
+  constexpr int kRounds = 40;
+  int wrong = 0;
+  for (int round = 0; round < kRounds; round++) {
+    int64_t n = 2 * round + 3;
+    {
+      std::lock_guard<std::mutex> lock(stub.script_mu);
+      if (round % 2 == 0) {
+        stub.script.policy_answers.push_back(answer(n));
+        stub.script.policy_answers.push_back(answer(n - 1));
+      } else {
+        stub.script.policy_answers.push_back(answer(n - 1));
+        stub.script.policy_answers.push_back(answer(n));
+      }
+      stub.script.policy_token = "r" + std::to_string(n);
+      stub.script.policy_revision = n;
+    }
+    Gate gate(2);
+    std::atomic<int> failed{0};
+    std::thread poll([&] {
+      gate.Arrive();
+      try {
+        pep.PullNow();
+      } catch (...) {
+        failed++;
+      }
+    });
+    std::thread refresh([&] {
+      gate.Arrive();
+      try {
+        pep.OnPolicyEvent(Parse(std::string("{\"pep\":\"") + kName + "\"}"));
+        pep.PullNow();
+      } catch (...) {
+        failed++;
+      }
+    });
+    poll.join();
+    refresh.join();
+    CHECK(failed == 0);
+    Status status = pep.GetStatus();
+    if (status.policy_revision != std::optional<uint64_t>(static_cast<uint64_t>(n)) ||
+        status.sync_token != "r" + std::to_string(n)) {
+      wrong++;
+    }
+  }
+  CHECK_MSG(wrong == 0, std::to_string(wrong) + " of " + std::to_string(kRounds) + " rounds ended on an older revision");
+  CHECK(pep.GetStatus().pulls_stale == static_cast<uint64_t>(kRounds / 2));
+}
+
 // The library never reads or changes the host's global locale, and lowercases
 // Unicode the same from every thread.
 TEST(concurrency_lowercasing_leaves_the_host_locale_alone) {

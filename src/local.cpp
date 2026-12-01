@@ -97,27 +97,53 @@ std::vector<std::pair<std::string, std::string>> Etag(const std::string &token) 
   return {{"If-None-Match", "\"" + token + "\""}};
 }
 
-std::vector<engine::PolicyDocument> RowsOf(const J &json) {
+std::vector<HeldRow> RowsOf(const J &json) {
   const J *listed = json.type == JType::Object ? json.find("policies") : nullptr;
   if (!listed || listed->type != JType::Array) throw PepError("policy", "the policy pull has no policies array");
-  std::vector<engine::PolicyDocument> rows;
+  std::vector<HeldRow> rows;
   for (const J &row : listed->a) {
-    engine::PolicyDocument document;
-    document.policy_id = TextOf(row, "policyId");
-    document.kind = TextOf(row, "kind");
-    document.version = TextOf(row, "version");
+    HeldRow held;
+    held.name = TextOf(row, "name");
+    held.document.policy_id = TextOf(row, "policyId");
+    held.document.kind = TextOf(row, "kind");
+    held.document.version = TextOf(row, "version");
     if (row.type == JType::Object) {
       const J *root = row.find("isRoot");
-      document.is_root = root && root->type == JType::Bool && root->b;
+      held.document.is_root = root && root->type == JType::Bool && root->b;
     }
-    document.document = TextOf(row, "document");
-    rows.push_back(std::move(document));
+    held.document.document = TextOf(row, "document");
+    held.revision = RevisionOf(row, "revision", "a policy row's revision");
+    rows.push_back(std::move(held));
   }
   int roots = 0;
   for (const auto &row : rows)
-    if (row.is_root) roots++;
+    if (row.document.is_root) roots++;
   if (roots != 1) throw PepError("policy", RStrip("the pulled set has no single root policy " + TextOf(json, "rootNote")));
   return rows;
+}
+
+// A document is the same document from one pull to the next by its name in
+// the repository, or by its PolicyId when the row has no name.
+std::string IdentityOf(const HeldRow &row) { return row.name.empty() ? "id:" + row.document.policy_id : "name:" + row.name; }
+
+// Keeps the highest revision of each document: a row older than the copy held
+// of the same document is replaced by that copy, so no document goes back
+// even inside a newer set. A row without a revision is taken as it is.
+void KeepNewestDocuments(std::vector<HeldRow> &rows, const Held *held) {
+  if (!held) return;
+  for (HeldRow &row : rows) {
+    if (!row.revision) continue;
+    for (const HeldRow &mine : held->rows) {
+      if (IdentityOf(mine) != IdentityOf(row)) continue;
+      if (mine.revision && *mine.revision > *row.revision) {
+        bool is_root = row.document.is_root;
+        row.document = mine.document;
+        row.document.is_root = is_root;
+        row.revision = mine.revision;
+      }
+      break;
+    }
+  }
 }
 
 void Walk(const engine::XmlNode &node, const std::string &name, std::vector<const engine::XmlNode *> &out) {
@@ -262,22 +288,86 @@ PipAnswers ReadPipAnswer(const std::string &text) {
   return out;
 }
 
-Pull PullPolicies(Credential &credential, const std::string &base, const std::string &name, const Held *held) {
+RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std::string &incoming_token,
+                              const std::optional<uint64_t> &held, const std::string &held_token) {
+  if (!incoming || !held) return RevisionVerdict::Install;
+  if (*incoming < *held) return RevisionVerdict::Older;
+  if (*incoming == *held && incoming_token != held_token) return RevisionVerdict::Conflict;
+  return RevisionVerdict::Install;
+}
+
+std::optional<uint64_t> RevisionOf(const J &node, const char *member, const std::string &what) {
+  if (node.type != JType::Object) return std::nullopt;
+  const J *value = node.find(member);
+  if (!value || value->type == JType::Null) return std::nullopt;
+  // The parser keeps an integer that fits int64 as Int and anything larger,
+  // or with a fraction or an exponent, as Float: only a non-negative Int up to
+  // kMaxRevision is a revision.
+  if (value->type != JType::Int || value->i < 0 || static_cast<uint64_t>(value->i) > kMaxRevision) {
+    throw PepError("policy", what + " is not an integer from 0 to 2^53 - 1");
+  }
+  return static_cast<uint64_t>(value->i);
+}
+
+std::optional<uint64_t> RevisionHeader(const std::string &text) {
+  std::string trimmed = Trim(text);
+  if (trimmed.empty()) return std::nullopt;
+  if (trimmed.size() > 16) throw PepError("policy", "the Policy-Revision header is not an integer from 0 to 2^53 - 1");
+  uint64_t value = 0;
+  for (char c : trimmed) {
+    if (c < '0' || c > '9') throw PepError("policy", "the Policy-Revision header is not an integer from 0 to 2^53 - 1");
+    value = value * 10 + static_cast<uint64_t>(c - '0');
+  }
+  if (value > kMaxRevision) throw PepError("policy", "the Policy-Revision header is not an integer from 0 to 2^53 - 1");
+  return value;
+}
+
+std::optional<uint64_t> RetryAfterMs(const std::string &text) {
+  std::string trimmed = Trim(text);
+  if (trimmed.empty() || trimmed.size() > 9) return std::nullopt;
+  uint64_t seconds = 0;
+  for (char c : trimmed) {
+    if (c < '0' || c > '9') return std::nullopt;
+    seconds = seconds * 10 + static_cast<uint64_t>(c - '0');
+  }
+  return seconds * 1000;
+}
+
+Pull PullPolicies(Credential &credential, const std::string &base, const std::string &name, const Held *held,
+                  const std::optional<uint64_t> &held_revision) {
   std::string policies_url = base + "/xacml/pep/policies?scope=bound-application&pep=" + Form(name);
   std::string catalogue_url = base + "/xacml/pep/authzen-catalogue";
   HttpResult policies_answer =
       credential.Call(Audience::Pep, "GET", policies_url, "application/json", Etag(held ? held->policy_token : ""), nullptr, "");
+  Pull pull;
   bool keep_policies = false;
-  std::vector<engine::PolicyDocument> policy_rows;
+  std::vector<HeldRow> policy_rows;
   std::string policy_token;
+  if (policies_answer.status == 503) {
+    // The service is still numbering a change: it never answers content its
+    // revision does not describe. Keep what is held and ask again soon.
+    pull.deferred = true;
+    pull.retry_after_ms = RetryAfterMs(policies_answer.header("Retry-After"));
+    return pull;
+  }
   if (policies_answer.status == 304 && held) {
     keep_policies = true;
+    pull.revision = RevisionHeader(policies_answer.header("Policy-Revision"));
   } else if (policies_answer.status == 200) {
     J json = ParseBody(policies_answer.body);
     if (json.type != JType::Object) throw PepError("policy", "the policy pull is not JSON");
     std::string sync = TextOf(json, "syncToken");
     policy_token = !sync.empty() ? sync : Unquote(policies_answer.header("ETag"));
+    std::optional<uint64_t> header = RevisionHeader(policies_answer.header("Policy-Revision"));
+    std::optional<uint64_t> body = RevisionOf(json, "revision", "the policy set's revision");
+    pull.revision = body ? body : header;
+    pull.policies_fresh = true;
+    pull.verdict = JudgeRevision(pull.revision, policy_token, held_revision, held ? held->policy_token : "");
+    // An older answer (another node a moment behind) is discarded before
+    // anything is compiled, the catalogue included: it is as old.
+    if (pull.verdict != RevisionVerdict::Install) return pull;
     policy_rows = RowsOf(json);
+    KeepNewestDocuments(policy_rows, held);
   } else {
     throw RefusalOf("the policy pull", policies_answer);
   }
@@ -302,18 +392,22 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
     throw RefusalOf("the catalogue pull", catalogue_answer);
   }
 
-  Pull pull;
   if (keep_policies && keep_catalogue) return pull;
   Held next;
   if (!keep_policies) {
+    std::vector<engine::PolicyDocument> documents;
+    documents.reserve(policy_rows.size());
+    for (const HeldRow &row : policy_rows) documents.push_back(row.document);
     engine::CompileError error;
-    engine::Policies compiled = engine::Policies::Compile(policy_rows, &error);
+    engine::Policies compiled = engine::Policies::Compile(documents, &error);
     if (!compiled.compiled()) throw PepError("policy", "the pulled set does not compile: " + error.Display());
     next.policies = std::move(compiled);
     next.policy_token = policy_token;
+    next.rows = std::move(policy_rows);
   } else {
     next.policies = held->policies;
     next.policy_token = held->policy_token;
+    next.rows = held->rows;
   }
   if (!keep_catalogue) {
     next.catalogue = std::move(catalogue);

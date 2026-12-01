@@ -11,6 +11,23 @@ The iya-sts remote Policy Enforcement Point, embedded in a C or C++ application.
 
 In both modes the PEP registers itself, sends a heartbeat, and ships decision records. It authenticates as a service account with an RFC 7523 assertion signed by its own key (`assertionKey`) to the client `sts-remote-pep`, and its tokens are DPoP-bound. Every failure is HTTP 403: no policy, an unreachable or failing service, a bad answer, an engine fault, and an exception while deciding. A missing attribute is a Deny, and a Permit carrying an obligation the host did not declare in `supportedObligations` is a Deny.
 
+## Policy revisions (`local` mode)
+
+iya-sts numbers every change to its policies. `GET /xacml/pep/policies` carries the repository's `revision` at the top, a `revision` on each policy row, and a `Policy-Revision` header on the 200 and on the 304. Two pulls, a poll and the refresh a `pep-policies-changed` event asks for, can be answered by two nodes of the service a moment apart, and the revision is how the PEP tells the newer answer from the older one:
+
+- The PEP holds the revision of the set it last installed. A set whose `revision` is lower is discarded and the held set kept; it is not an error and is counted in the status's `pulls_stale` (`pullsStale`). A set at the held revision under a different sync token is refused the same way, and said once in `last_error`.
+- Each document keeps its highest revision: a row older than the copy held of the same policy (by its name, or its `PolicyId` when it has none) is replaced by that copy, so no document goes back even inside a newer set.
+- A 304's `Policy-Revision` raises the held revision when it is higher, and never lowers it.
+- Every heartbeat reports the revision held as `policyRevision`. The service counts a PEP that reports one current only while it holds the repository's revision as well as its sync token.
+- A `503 temporarily_unavailable` (the service is still numbering a change) keeps the held set, is not a pull failure, and is counted in `pulls_deferred` (`pullsDeferred`). The PEP pulls again after `Retry-After`, or at its next poll if that is sooner, and never sooner than a second.
+- A revision that is not an integer from 0 to 2^53 - 1 (negative, fractional, too large, or a string) fails the pull and the held set stays.
+- The revision is compared and the set installed in one step, under the lock the set is published under, so pulls finishing in either order leave the newest set held.
+- A service that sends no revision is followed by its sync token alone, exactly as before: nothing is discarded, the heartbeat carries no `policyRevision`, and the status has none. A set without a revision installed after one that had it clears the held revision, and the next heartbeat sends `"policyRevision": null` to clear it at the service.
+
+`Status::policy_revision` (`policyRevision` in `iya_pep_status_json`, left out until one is held) is the revision held.
+
+`central` mode pulls no policies, so revisions change nothing there: every decision is the service's, and a `pep-policies-changed` event still drops the Permit cache and bumps its generation, so no Permit evaluated before the event is cached after it.
+
 ## Configuration
 
 `PepConfig::FromJson` (and `iya_pep_create`) reads the `pep` section. A member that is not listed here is refused.
@@ -38,7 +55,7 @@ In both modes the PEP registers itself, sends a heartbeat, and ships decision re
 
 One `Pep` (or one `iya_pep *`) is meant to be shared by every request thread of the application: `Decide`, `iya_pep_decide`, `iya_pep_decide_json`, `GetStatus`, `iya_pep_status_json`, `OnPolicyEvent`, `SetEventStream`, `PullNow`, `ReloadKey` and the thumbprints may be called from any number of threads at once.
 
-- A decision never waits for a pull or for another decision. In `local` mode the held policy set is published whole and replaced, never changed in place; a decision evaluates the set it started with. Pulls run one at a time, so an older set is never installed over a newer one.
+- A decision never waits for a pull or for another decision. In `local` mode the held policy set is published whole and replaced, never changed in place; a decision evaluates the set it started with. Pulls run one at a time, and the revision of a pulled set is compared with the one held and the set installed in one step under the lock it is published under, so an older set is never installed over a newer one, whichever pull finishes last.
 - In `central` mode the Permit cache is keyed by the whole evaluation request, the subject's id and claims included, so one subject's Permit is never another's. A Permit evaluated before a `pep-policies-changed` event, or before a failed evaluation or heartbeat drops the cache, is not cached after it.
 - `Start` and `Stop` may be called from any thread. `Start` registers and pulls without blocking `GetStatus` or `Stop`; a `Stop` during a `Start` waits for it and leaves nothing running; after `Stop` returns the PEP's thread has ended.
 - `Create` is the one call that must finish before the object is shared, and `iya_pep_destroy` (or the `Pep`'s destructor) must not race with any other call on the same object.
@@ -63,7 +80,7 @@ The concurrency tests (`tests/concurrency_tests.cpp`, named `concurrency_*`) and
 | `iya_pep_on_policy_event(pep, event_json)` | A `pep-policies-changed` event: 1 when acted on, 0 when it names another PEP. |
 | `iya_pep_set_event_stream(pep, state)` | `IYA_PEP_EVENT_STREAM_NONE`, `_REQUESTED`, `_EXCLUDED` or `_DOWN`, as the heartbeat reports it. |
 | `iya_pep_pull_now(pep, error, len)` | Pulls now. -1 with the reason; what is held stays. |
-| `iya_pep_status_json(pep)` | The status as camelCase JSON: counters, what is held, and the times in milliseconds. Holds no secret. |
+| `iya_pep_status_json(pep)` | The status as camelCase JSON: counters, what is held (`syncToken`, `policyRevision`, `policyCount`), and the times in milliseconds. Holds no secret. |
 | `iya_pep_string_free(s)` | Frees every string the functions above return. |
 
 ```c

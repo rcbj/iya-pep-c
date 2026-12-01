@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -57,6 +58,13 @@ struct Script {
   bool heartbeat_current = true;
   std::vector<J> policies;
   std::string policy_token = "p1";
+  // When set, the policy set's top-level revision: in the 200's body and in
+  // the Policy-Revision header of the 200 and the 304, as iya-sts sends it.
+  std::optional<int64_t> policy_revision;
+  // Answers to the policy pull, taken in order before the scripted set: a
+  // node of the service a moment behind (an older revision), a 503 with
+  // Retry-After. A 304 is sent without a body.
+  std::deque<Scripted> policy_answers;
   std::vector<J> catalogue_rows;
   std::string catalogue_token = "c1";
   bool obligations_profile = false;

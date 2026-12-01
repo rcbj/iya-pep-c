@@ -79,6 +79,12 @@ int iya_pep_test_stub_policy(iya_pep_test_stub *stub, const char *policy_id, con
   }
 }
 
+int iya_pep_test_stub_revision(iya_pep_test_stub *stub, long long revision) {
+  std::lock_guard<std::mutex> lock(stub->stub.script_mu);
+  stub->stub.script.policy_revision = static_cast<int64_t>(revision);
+  return 0;
+}
+
 int iya_pep_test_stub_catalogue_row(iya_pep_test_stub *stub, const char *row_json) {
   try {
     J row = iya::pep::Parse(row_json);

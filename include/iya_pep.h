@@ -108,11 +108,12 @@ int iya_pep_pull_now(iya_pep *pep, char *error, size_t error_len);
 
 /* The PEP's status as a JSON object with camelCase members (name, mode,
    application, registered, running, holdsPolicy, policyCount, syncToken,
-   decisions, allowed, refused, unavailable, undischargeable, keyThumbprint,
-   lastError, pdpUrl, protocolVersion, eventStream, the counters, and the
-   times in milliseconds: uptime, sincePolicyUpdate, sinceLastPull,
-   untilNextPull, sinceLastHeartbeat, untilNextHeartbeat, sinceLastEvent,
-   each left out until it has happened). Holds no secret. A new string
+   policyRevision (local mode; left out until a revision is held), decisions,
+   allowed, refused, unavailable, undischargeable, keyThumbprint, lastError,
+   pdpUrl, protocolVersion, eventStream, the counters, and the times in
+   milliseconds: uptime, sincePolicyUpdate, sinceLastPull, untilNextPull,
+   sinceLastHeartbeat, untilNextHeartbeat, sinceLastEvent, each left out
+   until it has happened). Holds no secret. A new string
    (iya_pep_string_free), or NULL for a NULL pep. */
 char *iya_pep_status_json(const iya_pep *pep);
 

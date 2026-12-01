@@ -791,4 +791,268 @@ TEST(a_stream_that_is_down_or_not_yet_reported_means_polling) {
   pep.Stop();
 }
 
+// Policy revisions (iya-sts #2352): a set the service answered from a node a
+// moment behind is older than the one held, and is discarded.
+
+Scripted PolicyAnswer(const std::string &token, J revision, std::vector<J> rows) {
+  Scripted one;
+  one.status = 200;
+  one.body = J::obj();
+  one.body.set("syncToken", J::str(token));
+  if (revision.type != JType::Null) one.body.set("revision", revision);
+  one.body.set("root", J::str("orders"));
+  J policies = J::arr();
+  for (J &row : rows) policies.a.push_back(std::move(row));
+  one.body.set("policies", std::move(policies));
+  one.body.set("withheld", J::arr());
+  one.body.set("note", J::str(""));
+  one.headers.emplace_back("ETag", "\"" + token + "\"");
+  return one;
+}
+
+J Revised(J row, int64_t revision) {
+  row.set("revision", J::integer(revision));
+  return row;
+}
+
+void ArmRevision(Stub &stub, const std::string &token, int64_t revision, bool read_allowed) {
+  std::lock_guard<std::mutex> lock(stub.script_mu);
+  stub.script.policies = {Revised(OrdersPolicy(read_allowed), revision)};
+  stub.script.policy_token = token;
+  stub.script.policy_revision = revision;
+}
+
+TEST(an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p7", 7, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-older"));
+  pep.PullNow();
+  CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(7));
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(PolicyAnswer("p6", J::integer(6), {Revised(OrdersPolicy(false), 6)}));
+  }
+  pep.PullNow();  // not an error
+  Status status = pep.GetStatus();
+  CHECK(status.sync_token == "p7");
+  CHECK(status.policy_revision == std::optional<uint64_t>(7));
+  CHECK(status.pulls_stale == 1);
+  CHECK(status.pull_failures == 0);
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // The held revision under another token is refused too, and said once.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(PolicyAnswer("p7b", J::integer(7), {Revised(OrdersPolicy(false), 7)}));
+  }
+  pep.PullNow();
+  status = pep.GetStatus();
+  CHECK(status.sync_token == "p7");
+  CHECK(status.pulls_stale == 2);
+  CHECK_MSG(status.last_error.find("revision 7") != std::string::npos, status.last_error);
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // A newer one is installed, and clears the note.
+  ArmRevision(stub, "p8", 8, false);
+  pep.PullNow();
+  status = pep.GetStatus();
+  CHECK(status.sync_token == "p8");
+  CHECK(status.policy_revision == std::optional<uint64_t>(8));
+  CHECK(status.last_error.find("revision") == std::string::npos);
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+TEST(a_304_raises_the_held_revision_and_a_lower_one_does_not_lower_it) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p1", 5, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-304"));
+  pep.PullNow();
+  CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(5));
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_revision = 9;  // a change outside this PEP's scope
+  }
+  pep.PullNow();
+  CHECK(stub.Count("/xacml/pep/policies") == 2);
+  CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(9));
+  CHECK(pep.GetStatus().pulls_changed == 1);
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_revision = 3;
+  }
+  pep.PullNow();
+  CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(9));
+  CHECK(pep.GetStatus().sync_token == "p1");
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+TEST(each_document_keeps_its_highest_revision) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p10", 10, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-doc"));
+  pep.PullNow();
+  // A newer set whose copy of the document is older than the one held.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(PolicyAnswer("p11", J::integer(11), {Revised(OrdersPolicy(false), 9)}));
+  }
+  pep.PullNow();
+  Status status = pep.GetStatus();
+  CHECK(status.sync_token == "p11");
+  CHECK(status.policy_revision == std::optional<uint64_t>(11));
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // A newer copy of it replaces it.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(PolicyAnswer("p12", J::integer(12), {Revised(OrdersPolicy(false), 12)}));
+  }
+  pep.PullNow();
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
+}
+
+TEST(a_revision_that_is_not_a_non_negative_integer_is_refused) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p1", 4, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-bad"));
+  pep.PullNow();
+  std::vector<Scripted> bad;
+  bad.push_back(PolicyAnswer("p2", J::integer(-1), {Revised(OrdersPolicy(false), 5)}));
+  bad.push_back(PolicyAnswer("p2", J::floating(5.5), {Revised(OrdersPolicy(false), 5)}));
+  bad.push_back(PolicyAnswer("p2", Parse("18446744073709551616"), {Revised(OrdersPolicy(false), 5)}));
+  bad.push_back(PolicyAnswer("p2", J::integer(9007199254740992LL), {Revised(OrdersPolicy(false), 5)}));
+  bad.push_back(PolicyAnswer("p2", J::str("5"), {Revised(OrdersPolicy(false), 5)}));
+  bad.push_back(PolicyAnswer("p2", J::integer(5), {Revised(OrdersPolicy(false), -5)}));
+  Scripted header = PolicyAnswer("p2", J::nul(), {Revised(OrdersPolicy(false), 5)});
+  header.headers.emplace_back("Policy-Revision", "-5");
+  bad.push_back(header);
+  Scripted unchanged;
+  unchanged.status = 304;
+  unchanged.headers.emplace_back("Policy-Revision", "99999999999999999999");
+  bad.push_back(unchanged);
+  uint64_t failures = 0;
+  for (Scripted &one : bad) {
+    {
+      std::lock_guard<std::mutex> lock(stub.script_mu);
+      stub.script.policy_answers.push_back(std::move(one));
+    }
+    bool threw = false;
+    try {
+      pep.PullNow();
+    } catch (const PepError &) {
+      threw = true;
+    }
+    CHECK(threw);
+    failures++;
+    Status status = pep.GetStatus();
+    CHECK(status.pull_failures == failures);
+    CHECK(status.sync_token == "p1");
+    CHECK(status.policy_revision == std::optional<uint64_t>(4));
+    CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  }
+  // The largest revision the service sends is taken.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(
+        PolicyAnswer("p3", J::integer(9007199254740991LL), {Revised(OrdersPolicy(false), 9007199254740991LL)}));
+  }
+  pep.PullNow();
+  CHECK(pep.GetStatus().policy_revision == std::optional<uint64_t>(9007199254740991ULL));
+}
+
+TEST(the_heartbeat_reports_the_policy_revision_held) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p1", 4, true);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-beat"));
+  pep.Start();
+  CHECK(stub.Wait(std::chrono::seconds(5), [&] { return stub.Count("/xacml/pep/heartbeat") >= 1; }));
+  J beat = stub.SeenEnding("/xacml/pep/heartbeat")[0].Json();
+  const J *revision = beat.find("policyRevision");
+  CHECK(revision && revision->type == JType::Int && revision->i == 4);
+  CHECK(Str(beat, "syncToken") == "p1");
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_revision = 6;
+  }
+  pep.PullNow();
+  CHECK(stub.Wait(std::chrono::seconds(5), [&] {
+    std::vector<Seen> beats = stub.SeenEnding("/xacml/pep/heartbeat");
+    const J body = beats.back().Json();
+    const J *now = body.find("policyRevision");
+    return now && now->type == JType::Int && now->i == 6;
+  }));
+  pep.Stop();
+}
+
+TEST(a_service_without_revisions_works_by_its_sync_token_alone) {
+  Stub stub;
+  ArmLocal(stub);
+  Pep pep = Pep::Create(LocalConfig(stub, "l-rev-none"));
+  pep.Start();
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  CHECK(!pep.GetStatus().policy_revision);
+  CHECK(stub.Wait(std::chrono::seconds(5), [&] { return stub.Count("/xacml/pep/heartbeat") >= 1; }));
+  CHECK(!stub.SeenEnding("/xacml/pep/heartbeat")[0].Json().has("policyRevision"));
+  pep.PullNow();
+  CHECK(stub.SeenEnding("/xacml/pep/policies").back().Header("If-None-Match") == "\"p1\"");
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policies = {OrdersPolicy(false)};
+    stub.script.policy_token = "p0";  // a token that does not sort after p1
+  }
+  pep.PullNow();
+  Status status = pep.GetStatus();
+  CHECK(status.sync_token == "p0");
+  CHECK(!status.policy_revision);
+  CHECK(status.pulls_stale == 0);
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  pep.Stop();
+  for (const Seen &seen : stub.SeenEnding("/xacml/pep/heartbeat")) CHECK(!seen.Json().has("policyRevision"));
+}
+
+TEST(a_503_with_retry_after_keeps_the_held_set_and_pulls_again_soon) {
+  Stub stub;
+  ArmLocal(stub);
+  ArmRevision(stub, "p1", 3, true);
+  PepConfig config = LocalConfig(stub, "l-rev-503");
+  config.poll_interval_ms = 60000;
+  config.heartbeat_interval_ms = 60000;
+  Pep pep = Pep::Create(std::move(config));
+  pep.PullNow();
+  Scripted busy;
+  busy.status = 503;
+  busy.body = Parse("{\"error\":\"temporarily_unavailable\",\"error_description\":\"the revision is being assigned\"}");
+  busy.headers.emplace_back("Retry-After", "1");
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(busy);
+  }
+  pep.PullNow();  // not an error
+  Status status = pep.GetStatus();
+  CHECK(status.pull_failures == 0);
+  CHECK(status.pulls_deferred == 1);
+  CHECK(status.sync_token == "p1");
+  CHECK(status.policy_revision == std::optional<uint64_t>(3));
+  CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  // Start's pull is answered 503 too; the PEP's thread asks again after
+  // about a second, though its poll is a minute away.
+  ArmRevision(stub, "p2", 4, false);
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_answers.push_back(busy);
+  }
+  auto began = std::chrono::steady_clock::now();
+  pep.Start();
+  CHECK(pep.GetStatus().pulls_deferred == 2);
+  CHECK(pep.GetStatus().sync_token == "p1");
+  CHECK(stub.Wait(std::chrono::seconds(5), [&] { return pep.GetStatus().policy_revision == std::optional<uint64_t>(4); }));
+  CHECK(std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(900));
+  CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
+  CHECK(pep.GetStatus().pull_failures == 0);
+  pep.Stop();
+}
+
 }  // namespace
