@@ -288,11 +288,9 @@ PipAnswers ReadPipAnswer(const std::string &text) {
   return out;
 }
 
-RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std::string &incoming_token,
-                              const std::optional<uint64_t> &held, const std::string &held_token) {
+RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std::optional<uint64_t> &held) {
   if (!incoming || !held) return RevisionVerdict::Install;
   if (*incoming < *held) return RevisionVerdict::Older;
-  if (*incoming == *held && incoming_token != held_token) return RevisionVerdict::Conflict;
   return RevisionVerdict::Install;
 }
 
@@ -362,7 +360,7 @@ Pull PullPolicies(Credential &credential, const std::string &base, const std::st
     std::optional<uint64_t> body = RevisionOf(json, "revision", "the policy set's revision");
     pull.revision = body ? body : header;
     pull.policies_fresh = true;
-    pull.verdict = JudgeRevision(pull.revision, policy_token, held_revision, held ? held->policy_token : "");
+    pull.verdict = JudgeRevision(pull.revision, held_revision);
     // An older answer (another node a moment behind) is discarded before
     // anything is compiled, the catalogue included: it is as old.
     if (pull.verdict != RevisionVerdict::Install) return pull;

@@ -822,7 +822,7 @@ void ArmRevision(Stub &stub, const std::string &token, int64_t revision, bool re
   stub.script.policy_revision = revision;
 }
 
-TEST(an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept) {
+TEST(an_older_revision_after_a_newer_one_is_refused_and_an_equal_one_installed) {
   Stub stub;
   ArmLocal(stub);
   ArmRevision(stub, "p7", 7, true);
@@ -841,24 +841,37 @@ TEST(an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept) {
   CHECK(status.pulls_stale == 1);
   CHECK(status.pull_failures == 0);
   CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
-  // The held revision under another token is refused too, and said once.
+  // The held revision under a new token (a description change or an orphan
+  // mark, which is no new revision) is installed and its token adopted.
+  uint64_t changed = status.pulls_changed;
   {
     std::lock_guard<std::mutex> lock(stub.script_mu);
-    stub.script.policy_answers.push_back(PolicyAnswer("p7b", J::integer(7), {Revised(OrdersPolicy(false), 7)}));
+    stub.script.policy_answers.push_back(PolicyAnswer("p7b", J::integer(7), {Revised(OrdersPolicy(true), 7)}));
   }
   pep.PullNow();
   status = pep.GetStatus();
-  CHECK(status.sync_token == "p7");
-  CHECK(status.pulls_stale == 2);
-  CHECK_MSG(status.last_error.find("revision 7") != std::string::npos, status.last_error);
+  CHECK(status.sync_token == "p7b");
+  CHECK(status.policy_revision == std::optional<uint64_t>(7));
+  CHECK(status.pulls_changed == changed + 1);
+  CHECK(status.pulls_stale == 1);
+  CHECK(status.last_error.empty());
+  CHECK(stub.SeenEnding("/xacml/pep/policies").back().Header("If-None-Match") == "\"p7\"");
   CHECK(pep.Decide(Alice(nullptr), On("read")).IsPermit());
-  // A newer one is installed, and clears the note.
+  // The next pull asks with the adopted token.
+  {
+    std::lock_guard<std::mutex> lock(stub.script_mu);
+    stub.script.policy_token = "p7b";
+  }
+  pep.PullNow();
+  CHECK(stub.SeenEnding("/xacml/pep/policies").back().Header("If-None-Match") == "\"p7b\"");
+  CHECK(pep.GetStatus().sync_token == "p7b");
+  // A newer one is installed; an older one after it is the only kind counted.
   ArmRevision(stub, "p8", 8, false);
   pep.PullNow();
   status = pep.GetStatus();
   CHECK(status.sync_token == "p8");
   CHECK(status.policy_revision == std::optional<uint64_t>(8));
-  CHECK(status.last_error.find("revision") == std::string::npos);
+  CHECK(status.pulls_stale == 1);
   CHECK(!pep.Decide(Alice(nullptr), On("read")).IsPermit());
 }
 

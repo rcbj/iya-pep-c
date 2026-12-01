@@ -358,20 +358,10 @@ struct Pep::Impl {
     if (!retry_pull_at || at < *retry_pull_at) retry_pull_at = at;
   }
 
-  void Refused(RevisionVerdict verdict, const std::optional<uint64_t> &revision) {
-    counters.Inc(counters.pulls_stale);
-    if (verdict == RevisionVerdict::Conflict) {
-      // Noted once (the problem is a map entry, not a log line per pull) and
-      // cleared by the next set installed.
-      Note("revision", "the service answered revision " + std::to_string(revision ? *revision : 0) +
-                           ", the one held, with a different sync token; the held set is kept");
-    }
-  }
-
   // Installs what a local pull brought. The revision is compared and the set
   // installed under held_mu in one step, so no two pulls, in any order, can
-  // leave an older set held: a set older than the held revision, or the held
-  // revision under another token, is discarded here whatever the pull saw.
+  // leave an older set held: a set strictly older than the held revision is
+  // discarded here whatever the pull saw. One at the held revision installs.
   bool Install(iya::pep::Pull &fresh) {
     std::shared_ptr<const Held> next;
     if (fresh.held) next = std::make_shared<const Held>(std::move(*fresh.held));
@@ -379,8 +369,7 @@ struct Pep::Impl {
     {
       std::lock_guard<std::mutex> lock(held_mu);
       if (fresh.policies_fresh && verdict == RevisionVerdict::Install) {
-        verdict = JudgeRevision(fresh.revision, next ? next->policy_token : std::string(), held_revision,
-                                held ? held->policy_token : std::string());
+        verdict = JudgeRevision(fresh.revision, held_revision);
       }
       if (verdict == RevisionVerdict::Install) {
         bool new_set = fresh.policies_fresh && next;
@@ -396,10 +385,10 @@ struct Pep::Impl {
       }
     }
     if (verdict != RevisionVerdict::Install) {
-      Refused(verdict, fresh.revision);
+      // Not an error: an answer from a node a moment behind.
+      counters.Inc(counters.pulls_stale);
       return false;
     }
-    if (fresh.changed) Note("revision", "");
     return fresh.changed;
   }
 

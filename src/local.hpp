@@ -39,17 +39,20 @@ struct Held {
 
 // What a pulled set's revision says against the one held.
 enum class RevisionVerdict {
-  Install,   // newer, or no revision on either side: the set may replace the held one
-  Older,     // lower than the one held: discarded, the held set kept
-  Conflict,  // the held revision with a different sync token: refused, the held set kept
+  Install,  // the held revision or newer, or no revision on either side: the set may replace the held one
+  Older,    // strictly lower than the one held: discarded, the held set kept
 };
 
 // The rule, in one place: the pull uses it to skip compiling a set it would
 // discard, and the install decides by it again under the lock it installs
-// under. A set or a holder without a revision (an older service) is decided by
-// its sync token alone, as before revisions.
-RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std::string &incoming_token,
-                              const std::optional<uint64_t> &held, const std::string &held_token);
+// under. Only a STRICTLY lower revision is refused: the service changes the
+// sync token without a new revision for a change that alters no decision (a
+// description, an orphan mark), so a set at the held revision under a new
+// token is installed and its token adopted; refusing it would leave the PEP
+// on a stale token, never current and pulling the set again every poll. A set
+// or a holder without a revision (an older service) is decided by its sync
+// token alone, as before revisions.
+RevisionVerdict JudgeRevision(const std::optional<uint64_t> &incoming, const std::optional<uint64_t> &held);
 
 struct Pull {
   bool changed = false;

@@ -229,7 +229,7 @@ if(IYA_PEP_BUILD_TESTS)
     the_status_reports_times_counters_and_what_is_held
     the_caller_fact_is_the_dn_the_registration_named
     a_stream_that_is_down_or_not_yet_reported_means_polling
-    an_older_revision_after_a_newer_one_is_refused_and_the_held_set_kept
+    an_older_revision_after_a_newer_one_is_refused_and_an_equal_one_installed
     a_304_raises_the_held_revision_and_a_lower_one_does_not_lower_it
     each_document_keeps_its_highest_revision
     a_revision_that_is_not_a_non_negative_integer_is_refused
