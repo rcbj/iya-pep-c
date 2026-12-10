@@ -29,3 +29,7 @@ docker build --target test .
 ```
 
 The `test` stage runs `ctest` in Debian bookworm, then the same suite built with ThreadSanitizer through `tests/tsan.sh`. TSan cannot start on a kernel with `vm.mmap_rnd_bits` = 32, and `setarch -R` is refused inside `docker build`, so a local build prints "TSan SKIPPED"; run the TSan half locally with `docker run --security-opt seccomp=unconfined` on the test image (`sh tests/tsan.sh /tmp/build-tsan`). GitHub Actions lowers the sysctl to 28 and builds with `--build-arg TSAN=required`, so CI never skips it. Concurrency tests are named `concurrency_*` (`tests/concurrency_tests.cpp`); a race is fixed, never added to `tests/tsan.supp`.
+
+## Notes another agent kept about this repository
+
+On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
