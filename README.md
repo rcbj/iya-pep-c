@@ -54,6 +54,12 @@ iya-sts numbers every change to its policies. `GET /xacml/pep/policies` carries 
 | `tlsCa` | the system's | PEM file of the trust anchors for the service's TLS certificate. |
 | `timeoutMs` | `10000` | Each HTTP call's timeout (100 to 86400000). |
 
+### Signatures it makes and verifies
+
+The PEP signs its self-assertion and its DPoP proofs with ES256 or RS256, by the kind of key. It has no post-quantum algorithm: an ML-DSA or composite key is refused as a configuration error.
+
+It verifies no signature itself. The service answers it over TLS, whose server certificate is checked, and it treats its access token as opaque. The host library verifies the signal stream before it calls the PEP. So the realm may sign its tokens in any algorithm, post-quantum ones included, without a change here.
+
 ## Thread safety
 
 One `Pep` (or one `iya_pep *`) is meant to be shared by every request thread of the application: `Decide`, `iya_pep_decide`, `iya_pep_decide_json`, `GetStatus`, `iya_pep_status_json`, `OnPolicyEvent`, `SetEventStream`, `PullNow`, `ReloadKey` and the thumbprints may be called from any number of threads at once.
